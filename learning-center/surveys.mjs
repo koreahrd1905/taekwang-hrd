@@ -32,6 +32,49 @@ const savedCourseView = (c, state) => {
   return saved ? {id:saved.id,title:saved.title,date:saved.date,capacity:saved.capacity,instructor:saved.instructor} : courseView(c,state);
 };
 
+export function surveyRecipients(state, courseId) {
+  const course = state.courses.find(c => c.id === courseId);
+  if (!course) throw fail('교육과정을 찾을 수 없습니다.', 404);
+  return state.apps.filter(a => a.courseId === courseId).map(a => {
+    const phone = String(a.phone || '').replace(/[\s()-]/g,'');
+    const status = a.cancellationRequest?.state === 'pending' ? '취소신청' : a.status;
+    const eligible = ['승인','신청완료'].includes(status) && /^010\d{8}$/.test(phone);
+    return {id:a.id,name:a.name,employeeId:a.employeeId,company:a.company || '',department:a.department || '',
+      phone,status,eligible,reason:eligible ? '' : !['승인','신청완료'].includes(status) ? '현재 신청상태로는 발송할 수 없습니다.' : '휴대폰 번호를 확인하세요.'};
+  });
+}
+
+export function surveyInvitationText(course, origin, note = '') {
+  return '[태광러닝센터 | 교육 만족도 설문]\n「'+course.title+'」\n교육일: '+course.date+
+    '\n교육 개선을 위한 익명 설문에 참여해 주세요. 약 3분 소요됩니다.\n아래 주소를 누르면 바로 응답할 수 있습니다.\n'+
+    new URL('/survey?course='+encodeURIComponent(course.id),origin).href+(note?'\n\n'+note:'');
+}
+
+export function prepareSurveySms(state, input, origin) {
+  if (!input || typeof input.courseId !== 'string' || !Array.isArray(input.applicationIds) ||
+      input.applicationIds.length < 1 || input.applicationIds.length > 1000 ||
+      input.applicationIds.some(id => typeof id !== 'string') ||
+      typeof (input.note ?? '') !== 'string' || (input.note || '').length > 300) throw fail('과정과 문자 발송 대상을 확인하세요.');
+  const course = state.courses.find(c => c.id === input.courseId);
+  if (!course) throw fail('교육과정을 찾을 수 없습니다.',404);
+  if (!isOpen(state,course)) throw fail('설문 접수를 연 뒤 안내 문자를 발송하세요.',409);
+  const byId = new Map(surveyRecipients(state,course.id).map(a=>[a.id,a]));
+  const selected = [...new Set(input.applicationIds)].map(id=>{
+    const a=byId.get(id);
+    if (!a || !a.eligible) throw fail('발송 대상의 과정·신청상태·연락처가 변경되었습니다. 명단을 새로고침하세요.',409);
+    return a;
+  });
+  const text=surveyInvitationText(course,origin,(input.note || '').trim());
+  if (Buffer.byteLength(text,'utf8') > 2000) throw fail('문자 내용이 너무 깁니다. 추가 안내를 줄여 주세요.');
+  let image=null;
+  if (input.image !== undefined && input.image !== null) {
+    if (typeof input.image !== 'string' || !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(input.image)) throw fail('QR 이미지를 다시 생성해 주세요.');
+    image=Buffer.from(input.image.slice(input.image.indexOf(',')+1),'base64');
+    if (image.length > 200*1024 || image.length < 4 || image[0]!==255 || image[1]!==216 || image.at(-2)!==255 || image.at(-1)!==217) throw fail('QR 이미지는 200KB 이하 JPG여야 합니다.');
+  }
+  return {messages:selected.map(a=>({to:a.phone,text})),image};
+}
+
 export function surveySummary(state, courseId) {
   const course = surveyCourses(state).find(c => c.id === courseId);
   if (!course) throw fail('교육과정을 찾을 수 없습니다.', 404);
@@ -135,6 +178,13 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
         const state = await read();
         if (url.pathname === '/api/surveys/admin/courses') {
           reply(res, 200, {courses: surveyCourses(state).map(c => ({...savedCourseView(c, state), open: isOpen(state, c)}))});
+          return true;
+        }
+        if (url.pathname === '/api/surveys/admin/recipients') {
+          const course=state.courses.find(c=>c.id===id);
+          if (!course) throw fail('교육과정을 찾을 수 없습니다.',404);
+          reply(res,200,{course:courseView(course,state),open:isOpen(state,course),
+            message:surveyInvitationText(course,origin || url.origin),recipients:surveyRecipients(state,id)});
           return true;
         }
         if (url.pathname === '/api/surveys/admin/references') {

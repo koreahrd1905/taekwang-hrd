@@ -1,5 +1,5 @@
 import http from 'node:http';
-import {createSurveyRoutes} from './surveys.mjs';
+import {createSurveyRoutes,prepareSurveySms} from './surveys.mjs';
 import {createLearnerRoutes} from './learner-selfservice.mjs';
 import {createStorageRoutes} from './sheets-store.mjs';
 import {createAdminAuth} from './admin-auth.mjs';
@@ -64,19 +64,35 @@ export function createServer({env=process.env,fetcher=fetch,root=ROOT}={}){
  if(req.method==='GET'&&url.pathname==='/assets/taekwang-ci.svg'){res.writeHead(200,{'Content-Type':'image/svg+xml','Cache-Control':'public, max-age=86400','X-Content-Type-Options':'nosniff'});fs.createReadStream(path.join(root,'assets','taekwang-ci.svg')).pipe(res);return}
  if(req.method==='GET'&&url.pathname==='/assets/taekwang-ci.png'){res.writeHead(200,{'Content-Type':'image/png','Cache-Control':'public, max-age=86400'});fs.createReadStream(path.join(root,'assets','taekwang-ci.png')).pipe(res);return}
  if(req.method==='GET'&&(url.pathname==='/'||url.pathname==='/education_portal_v3_1.html')){res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});fs.createReadStream(path.join(root,'education_portal_v3_1.html')).pipe(res);return}
- if(req.method!=='POST'||url.pathname!=='/api/sms/send')return reply(res,404,{error:'요청 경로를 찾지 못했습니다.'});
+ if(req.method!=='POST'||!['/api/sms/send','/api/sms/survey'].includes(url.pathname))return reply(res,404,{error:'요청 경로를 찾지 못했습니다.'});
+ if(url.pathname==='/api/sms/survey')await adminAuth.ensureReady();
  if(!adminAuth.authenticated(req))return reply(res,401,{error:'관리자 로그인 시간이 만료되었습니다. 다시 로그인하세요.'});
  if(req.headers.origin&&req.headers.origin!==(env.RENDER_EXTERNAL_URL?new URL(env.RENDER_EXTERNAL_URL).origin:'http://'+expectedHost))return reply(res,403,{error:'동일한 서버 화면에서 요청하세요.'});
  if(!env.SOLAPI_API_KEY||!env.SOLAPI_API_SECRET||!/^0\d{8,10}$/.test(env.SOLAPI_FROM||''))return reply(res,503,{error:'서버에 SOLAPI API Key, Secret, 등록 발신번호를 설정하세요.'});
  if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))return reply(res,415,{error:'JSON 요청만 허용합니다.'});
  const id=req.headers['idempotency-key'];if(typeof id!=='string'||!/^[a-zA-Z0-9-]{16,80}$/.test(id))return reply(res,400,{error:'요청 식별자가 올바르지 않습니다.'});
  const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>8*1024*1024)return reply(res,413,{error:'요청이 너무 큽니다.'});chunks.push(chunk)}const raw=Buffer.concat(chunks).toString('utf8');
- let messages;try{messages=validateMessages(JSON.parse(raw).messages,env.SOLAPI_FROM)}catch(error){return reply(res,400,{error:error.message})}
- const hash=crypto.createHash('sha256').update(JSON.stringify(messages)).digest('hex');
+ let messages,surveyImage;
+ try{
+  const input=JSON.parse(raw);
+  if(url.pathname==='/api/sms/survey'){
+   const prepared=prepareSurveySms(await storageRoutes.store.call('admin'),input,env.RENDER_EXTERNAL_URL||url.origin);
+   messages=validateMessages(prepared.messages,env.SOLAPI_FROM);surveyImage=prepared.image;
+  }else messages=validateMessages(input.messages,env.SOLAPI_FROM);
+ }catch(error){return reply(res,error.status||400,{error:error.message})}
+ const hash=crypto.createHash('sha256').update(JSON.stringify(messages)+(surveyImage?crypto.createHash('sha256').update(surveyImage).digest('hex'):'')).digest('hex');
  if(ledger[id]){const old=ledger[id];if(old.hash!==hash)return reply(res,409,{error:'같은 요청 식별자로 내용을 바꿀 수 없습니다.'});if(old.state==='complete')return reply(res,old.httpStatus,old.result);return reply(res,409,{error:'이 요청은 이미 처리 중이거나 접수 결과가 불명확합니다. SOLAPI 발송 내역을 확인하세요.',uncertain:true})}
  // 실제 요청 전에 디스크에 기록해 중복 클릭·재시작·통신 오류로 인한 재발송을 방지합니다.
  ledger[id]={hash,state:'pending',created:new Date().toISOString()};persist();
+ let sendStarted=false;
  try{
+ if(surveyImage){
+  const uploaded=await fetcher('https://api.solapi.com/storage/v1/files',{method:'POST',headers:{'Content-Type':'application/json',Authorization:authHeader(env.SOLAPI_API_KEY,env.SOLAPI_API_SECRET)},body:JSON.stringify({file:surveyImage.toString('base64'),type:'MMS',name:'교육 만족도 설문 QR.jpg'}),signal:AbortSignal.timeout(25000)});
+  const imageData=await uploaded.json();
+  if(!uploaded.ok||typeof imageData.fileId!=='string'||!imageData.fileId)throw Error('QR 이미지 업로드에 실패했습니다.');
+  messages=messages.map(m=>({...m,imageId:imageData.fileId,subject:'교육 만족도 설문 안내'}));
+ }
+ sendStarted=true;
  const upstream=await fetcher('https://api.solapi.com/messages/v4/send-many/detail',{method:'POST',headers:{'Content-Type':'application/json','Authorization':authHeader(env.SOLAPI_API_KEY,env.SOLAPI_API_SECRET)},body:JSON.stringify({messages,allowDuplicates:true,showMessageList:true}),signal:AbortSignal.timeout(25000)});
  const data=await upstream.json();if(upstream.status>=500)throw Error('SOLAPI 서버 응답 오류');
  let result,status;if(!upstream.ok){status=502;result={error:'SOLAPI가 요청을 거절했습니다. '+String(data.errorCode||'')+' '+String(data.errorMessage||data.message||'발신번호·계정 상태를 확인하세요.').slice(0,250)}}else{
@@ -85,7 +101,9 @@ export function createServer({env=process.env,fetcher=fetch,root=ROOT}={}){
  status=200;result={accepted,failed,groupId:data.groupInfo.groupId||'',failures:(data.failedMessageList||[]).map(m=>({to:m.to,reason:m.statusMessage||m.statusCode||'접수 실패'}))};
  }
  ledger[id]={...ledger[id],state:'complete',httpStatus:status,result};persist();return reply(res,status,result);
- }catch(error){ledger[id]={...ledger[id],state:'unknown'};persist();return reply(res,502,{error:'접수 여부가 불명확합니다. 자동 재발송하지 않습니다. SOLAPI 발송 내역을 먼저 확인하세요.',uncertain:true})}
+ }catch(error){
+ if(!sendStarted){const result={error:'QR 이미지 업로드에 실패하여 문자가 발송되지 않았습니다. 새 발송 작성 후 다시 시도해 주세요.'};ledger[id]={...ledger[id],state:'complete',httpStatus:502,result};persist();return reply(res,502,result)}
+ ledger[id]={...ledger[id],state:'unknown'};persist();return reply(res,502,{error:'접수 여부가 불명확합니다. 자동 재발송하지 않습니다. SOLAPI 발송 내역을 먼저 확인하세요.',uncertain:true})}
  }catch(error){if(!res.headersSent)reply(res,500,{error:'서버 처리 오류입니다. 발송 요청을 했다면 SOLAPI 발송 내역을 확인하세요.',uncertain:true});else res.end()}
  });
 }

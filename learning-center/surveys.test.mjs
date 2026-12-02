@@ -3,21 +3,37 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import {createServer} from './server.mjs';
 import {mergeStorageChanges} from './sheets-store.mjs';
-import {surveySummary, SURVEY_QUESTIONS} from './surveys.mjs';
+import {surveySummary, SURVEY_QUESTIONS,prepareSurveySms} from './surveys.mjs';
 
 const seed = () => ({revision:1, courses:[
   {id:'weekend-b', title:'[주말 B과정] Gemini Notebook', date:'2026-12-12', capacity:37, instructorId:'teacher'},
   {id:'other', title:'다른 과정', date:'2026-11-21', capacity:30}
 ], apps:[{id:'a1',courseId:'weekend-b',status:'승인'}], instructors:[{id:'teacher',name:'검증 강사',company:'검증 연구소'}]});
 
-async function harness(t, initial = seed()) {
+async function harness(t, initial = seed(), smsMode = 'success') {
   let state = initial, failAfterSave = false, conflict = false, saves = 0, reads = 0;
+  const smsCalls=[],uploads=[];
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hrd-survey-'));
   const env = {GOOGLE_SHEETS_WEB_APP_URL:'https://script.google.com/macros/s/test/exec',
-    GOOGLE_SHEETS_SHARED_SECRET:'test-only-survey-signing-secret-1234567890'};
+    GOOGLE_SHEETS_SHARED_SECRET:'test-only-survey-signing-secret-1234567890',
+    SOLAPI_API_KEY:'mock-key',SOLAPI_API_SECRET:'mock-secret',SOLAPI_FROM:'0212345678'};
   const fetcher = async (_url, options) => {
+    if(_url==='https://api.solapi.com/storage/v1/files'){
+      uploads.push(JSON.parse(options.body));
+      assert.match(options.headers.Authorization,/^HMAC-SHA256 /);
+      if(smsMode==='uploadFail')return Response.json({error:'mock upload failure'},{status:400});
+      return Response.json({fileId:'mock-qr-file'});
+    }
+    if(_url==='https://api.solapi.com/messages/v4/send-many/detail'){
+      const request=JSON.parse(options.body);smsCalls.push(request);
+      if(smsMode==='unknown')throw Error('mock disconnected after delivery request');
+      const failed=smsMode==='partial'?1:0;
+      return Response.json({groupInfo:{groupId:'mock-survey-group',count:{registeredSuccess:request.messages.length-failed,registeredFailed:failed}},
+        failedMessageList:failed?[{to:request.messages[0].to,statusMessage:'mock failed'}]:[]});
+    }
     const envelope=JSON.parse(options.body);
     const {action,payload}=JSON.parse(Buffer.from(envelope.body,'base64').toString());
     if(action==='admin'){reads++;return Response.json({ok:true,data:structuredClone(state)});}
@@ -39,14 +55,14 @@ async function harness(t, initial = seed()) {
   }
   let base=await start();
   t.after(async()=>{await new Promise(resolve=>server.close(resolve));fs.rmSync(root,{recursive:true,force:true});});
-  const request=(route,body,cookie)=>fetch(base+route,{method:body?'POST':'GET',
-    headers:{...(body?{'Content-Type':'application/json'}:{}),...(cookie?{Cookie:cookie}:{})},...(body?{body:JSON.stringify(body)}:{})});
+  const request=(route,body,cookie,headers={})=>fetch(base+route,{method:body?'POST':'GET',
+    headers:{...(body?{'Content-Type':'application/json'}:{}),...(cookie?{Cookie:cookie}:{}),...headers},...(body?{body:JSON.stringify(body)}:{})});
   const login=async()=>{
     let response=await request('/api/admin/setup',{password:'survey-test-password'});
     if(response.status===409)response=await request('/api/admin/login',{password:'survey-test-password'});
     return response.headers.get('set-cookie').split(';')[0];
   };
-  return {request,login,state:()=>state,saves:()=>saves,reads:()=>reads,disconnect(){failAfterSave=true;},conflict(){conflict=true;},
+  return {request,login,state:()=>state,smsCalls,uploads,saves:()=>saves,reads:()=>reads,disconnect(){failAfterSave=true;},conflict(){conflict=true;},
     async restart(){await new Promise(resolve=>server.close(resolve));base=await start();}};
 }
 const response=(id='a'.repeat(32))=>({courseId:'weekend-b',responseId:id,version:1,
@@ -162,4 +178,104 @@ test('설문을 연 뒤 저장할 때 재조회 없이 저장하고 버전 충�
   assert.equal(h.reads(),reads+1,'reload on an optimistic revision conflict');
   assert.equal(h.state()._surveys.responses.length,2);
   assert(h.state().apps.some(a=>a.id==='concurrent'));
+});
+
+const smsState=()=>{
+ const state=seed();
+ state.apps=[
+  {id:'r1',courseId:'weekend-b',name:'모의1',employeeId:'T1',status:'승인',phone:'010-1234-5678'},
+  {id:'r2',courseId:'weekend-b',name:'모의2',employeeId:'T2',status:'신청완료',phone:'01012345678'},
+  {id:'r3',courseId:'other',name:'다른과정',employeeId:'T3',status:'승인',phone:'01087654321'},
+  {id:'r4',courseId:'weekend-b',name:'취소자',employeeId:'T4',status:'취소',phone:'01011112222'},
+  {id:'r5',courseId:'weekend-b',name:'번호오류',employeeId:'T5',status:'승인',phone:'123'},
+  {id:'r6',courseId:'weekend-b',name:'취소신청자',employeeId:'T6',status:'승인',phone:'01011113333',cancellationRequest:{state:'pending'}},
+  {id:'r7',courseId:'weekend-b',name:'추가대상',employeeId:'T7',status:'승인',phone:'01022223333'}
+ ];return state;
+};
+const smsInput=()=>({courseId:'weekend-b',applicationIds:['r1','r2'],note:'교육 종료 후 응답해 주세요.'});
+const jpeg='data:image/jpeg;base64,'+Buffer.from([255,216,255,217]).toString('base64');
+
+test('과정별 문자 대상은 관리자만 조회하며 취소·번호 오류와 다른 과정의 선택을 서버에서 차단한다',async t=>{
+ const h=await harness(t,smsState());
+ assert.equal((await h.request('/api/surveys/admin/recipients?course=weekend-b')).status,401);
+ assert.equal((await h.request('/api/sms/survey',smsInput(),null,{'Idempotency-Key':'survey-test-00001'})).status,401);
+ const cookie=await h.login();
+ const list=await (await h.request('/api/surveys/admin/recipients?course=weekend-b',null,cookie)).json();
+ assert(!list.recipients.some(a=>a.id==='r3'));
+ for(const id of ['r4','r5','r6'])assert.equal(list.recipients.find(a=>a.id===id).eligible,false);
+ for(const id of ['r3','r4','r5','r6']){
+  assert.equal((await h.request('/api/sms/survey',{...smsInput(),applicationIds:[id]},cookie,{'Idempotency-Key':'survey-invalid-00001'})).status,409);
+ }
+ assert.equal(h.smsCalls.length,0);
+ assert.throws(()=>prepareSurveySms(smsState(),{...smsInput(),image:'https://external.invalid/picture'},'https://test.invalid'));
+ assert.throws(()=>prepareSurveySms(smsState(),{...smsInput(),image:'data:image/jpeg;base64,'+Buffer.alloc(210000,255).toString('base64')},'https://test.invalid'));
+});
+
+test('선택 교육생의 QR MMS는 이미지 한 번 업로드·중복 번호 제외·동일 요청 중복 발송 방지',async t=>{
+ const h=await harness(t,smsState()),cookie=await h.login(),input={...smsInput(),image:jpeg};
+ const headers={'Idempotency-Key':'survey-qr-send-00001'};
+ const result=await (await h.request('/api/sms/survey',input,cookie,headers)).json();
+ assert.equal(result.accepted,1);assert.equal(result.failed,0);
+ assert.equal(h.uploads.length,1);assert.equal(h.uploads[0].type,'MMS');
+ assert.equal(h.smsCalls.length,1);
+ assert.equal(h.smsCalls[0].messages.length,1);
+ assert.equal(h.smsCalls[0].messages[0].imageId,'mock-qr-file');
+ assert(h.smsCalls[0].messages[0].text.includes('/survey?course=weekend-b'));
+ assert(h.smsCalls[0].messages[0].text.includes(input.note));
+ assert.equal((await h.request('/api/sms/survey',input,cookie,headers)).status,200);
+ assert.equal(h.smsCalls.length,1);assert.equal(h.uploads.length,1);
+ assert.equal((await h.request('/api/sms/survey',{...input,note:'변경된 내용'},cookie,headers)).status,409);
+});
+
+test('설문 주소 문자 발송과 부분 실패 및 이미지 업로드 실패·접수 불명확 상태를 구분한다',async t=>{
+ const partial=await harness(t,smsState(),'partial'),cookie=await partial.login();
+ const reply=await (await partial.request('/api/sms/survey',{...smsInput(),applicationIds:['r1','r7']},cookie,{'Idempotency-Key':'survey-link-partial-001'})).json();
+ assert.equal(reply.accepted,1);assert.equal(reply.failed,1);assert.equal(reply.failures.length,1);
+ assert.equal(partial.uploads.length,0);assert(!partial.smsCalls[0].messages[0].imageId);
+ const upload=await harness(t,smsState(),'uploadFail'),uploadCookie=await upload.login();
+ const failure=await upload.request('/api/sms/survey',{...smsInput(),image:jpeg},uploadCookie,{'Idempotency-Key':'survey-upload-fail-001'});
+ assert.equal(failure.status,502);assert.equal(upload.smsCalls.length,0);
+ assert.equal((await failure.json()).uncertain,undefined);
+ const unknown=await harness(t,smsState(),'unknown'),unknownCookie=await unknown.login(),headers={'Idempotency-Key':'survey-unknown-send-01'};
+ assert.equal((await (await unknown.request('/api/sms/survey',smsInput(),unknownCookie,headers)).json()).uncertain,true);
+ assert.equal((await unknown.request('/api/sms/survey',smsInput(),unknownCookie,headers)).status,409);
+ assert.equal(unknown.smsCalls.length,1);
+});
+
+test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과정 변경 시 선택을 초기화한다',async()=>{
+ const nodes=new Map();
+ const node=id=>{
+  if(!nodes.has(id))nodes.set(id,{value:'',checked:false,disabled:false,textContent:'',dataset:{},children:[],
+   set innerHTML(value){this.html=value;this.children=Array.from(value.matchAll(/data-survey-recipient="([^"]+)"([^>]*)>/g),m=>({dataset:{surveyRecipient:m[1]},checked:m[2].includes('checked'),disabled:m[2].includes('disabled')}));},
+   get innerHTML(){return this.html||'';},querySelectorAll(){return this.children;}});
+  return nodes.get(id);
+ };
+ let sent=null,resolveRead;
+ const loaded=new Promise(resolve=>{resolveRead=resolve;});
+ const metadata={open:true,message:'설문 주소',recipients:[
+  {id:'one',name:'모의1',employeeId:'T1',company:'회사',department:'부서',phone:'01012345678',status:'승인',eligible:true},
+  {id:'two',name:'모의2',employeeId:'T2',company:'회사',department:'부서',phone:'01087654321',status:'신청완료',eligible:true}
+ ]};
+ const context={document:{getElementById:node},location:{search:'?admin=1'},URLSearchParams,AbortController,setTimeout,clearTimeout,confirm:()=>true,
+  crypto:{randomUUID:()=> 'survey-browser-test-001'},fetch:async(url,options)=>{
+   if(url.includes('admin/recipients')){resolveRead();return Response.json(metadata);}
+   sent={url,options,body:JSON.parse(options.body)};return Response.json({accepted:1,failed:0,groupId:'mock-ui'});
+  }};
+ let source=fs.readFileSync(new URL('./survey-app.js',import.meta.url),'utf8');
+ source=source.replace('(admin?dashboard():learner()).catch(error=>{','globalThis.smsUi={installSurveySms};return;(admin?dashboard():learner()).catch(error=>{');
+ vm.createContext(context);vm.runInContext(source,context);
+ node('surveySmsFilter').value='승인';node('surveySmsImage').checked=true;
+ const select={value:'weekend-b',disabled:false};
+ const reset=context.smsUi.installSurveySms(select,()=>jpeg);
+ node('surveySms').open=true;node('surveySms').ontoggle();await loaded;
+ await new Promise(resolve=>setTimeout(resolve,0));
+ node('surveySmsSelectAll').checked=true;node('surveySmsSelectAll').onchange();
+ await node('sendSurveySms').onclick();
+ assert.equal(sent.url,'/api/sms/survey');
+ assert.deepEqual(sent.body.applicationIds,['one']);
+ assert.equal(sent.body.image,jpeg);
+ assert.equal(node('sendSurveySms').disabled,true);
+ select.value='another';reset();
+ assert(node('surveySmsSelection').textContent.includes('선택 0명'));
+ await new Promise(resolve=>setTimeout(resolve,0));
 });
