@@ -250,7 +250,7 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
    get innerHTML(){return this.html||'';},querySelectorAll(){return this.children;}});
   return nodes.get(id);
  };
- let sent=null,resolveRead;
+ let sent=null,resolveRead,rosterReads=0,contactFailure=false;
  const loaded=new Promise(resolve=>{resolveRead=resolve;});
  const metadata={open:true,message:'설문 주소',recipients:[
   {id:'one',name:'모의1',employeeId:'T1',company:'회사',department:'부서',phone:'01012345678',status:'승인',eligible:true},
@@ -258,8 +258,8 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
  ]};
  const context={document:{getElementById:node},location:{search:'?admin=1'},URLSearchParams,AbortController,TextEncoder,setTimeout,clearTimeout,confirm:()=>true,
   crypto:{randomUUID:()=> 'survey-browser-test-001'},fetch:async(url,options)=>{
-   if(url.includes('admin/contacts')){const data=JSON.parse(options.body);const contact={...data,id:'manual-ui-test',status:'직접추가',eligible:true};metadata.recipients.push(contact);return Response.json({ok:true,contact});}
-   if(url.includes('admin/recipients')){resolveRead();return Response.json(metadata);}
+   if(url.includes('admin/contacts')){if(contactFailure)return Response.json({error:'모의 저장 실패'},{status:503});const data=JSON.parse(options.body);const contact={...data,id:'manual-ui-test',status:'직접추가',eligible:true};metadata.recipients.push(contact);return Response.json({ok:true,contact,roster:metadata});}
+   if(url.includes('admin/recipients')){rosterReads++;resolveRead();return Response.json(metadata);}
    sent={url,options,body:JSON.parse(options.body)};return Response.json({accepted:1,failed:0,groupId:'mock-ui'});
   }};
  let source=fs.readFileSync(new URL('./survey-app.js',import.meta.url),'utf8');
@@ -284,7 +284,15 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
  assert(node('surveySmsSelection').textContent.includes('선택 0명'));
  await new Promise(resolve=>setTimeout(resolve,0));
  ['Name','Company','Department','Phone'].forEach((key,i)=>node('manualSurvey'+key).value=['추가 교육생','회사','부서','01055556666'][i]);
+ contactFailure=true;
  await node('manualSurveyRecipientForm').onsubmit({preventDefault(){}});
+ assert.equal(node('manualSurveyName').value,'추가 교육생');
+ assert.equal(node('manualSurveyRecipientStatus').textContent,'모의 저장 실패');
+ assert.equal(node('saveManualSurveyRecipient').disabled,false);
+ contactFailure=false;
+ const readsBeforeSave=rosterReads;
+ await node('manualSurveyRecipientForm').onsubmit({preventDefault(){}});
+ assert.equal(rosterReads,readsBeforeSave,'저장 성공 뒤 전체 명단을 재조회하지 않는다');
  assert.equal(node('surveySmsFilter').value,'직접추가');
  assert(node('surveySmsRows').innerHTML.includes('추가 교육생'));
  assert.equal(node('manualSurveyName').value,'');
@@ -333,4 +341,23 @@ test('별도 발송 명단은 인증·번호 검증 후 과정별 저장되고 �
  assert.throws(()=>prepareSurveySms(h.state(),{courseId:'other',applicationIds:[person.id]},'https://portal.test'));
  const send=await h.request('/api/sms/survey',{courseId:'weekend-b',applicationIds:[person.id]},nextCookie,{'Idempotency-Key':'manual-contact-sms-test-001'});
  assert.equal(send.status,200);assert.equal(h.smsCalls.length,1);assert.equal(h.smsCalls[0].messages[0].to,'01055556666');
+});
+
+
+test('명단 저장은 추가 조회 없이 시트 쓰기 한 번으로 현재 과정의 최신 목록을 반환한다',async t=>{
+ const h=await harness(t,smsState()),cookie=await h.login();
+ await h.request('/api/surveys/admin/recipients?course=weekend-b',null,cookie);
+ const reads=h.reads(),saves=h.saves();
+ const contact={courseId:'weekend-b',requestId:'save-speed-test-0001',name:'속도 검증',company:'모의회사',department:'모의부서',phone:'01011112222'};
+ const response=await h.request('/api/surveys/admin/contacts',contact,cookie);
+ assert.equal(response.status,200);assert.match(response.headers.get('Server-Timing'),/^contact-save;dur=/);
+ const data=await response.json();
+ assert.equal(h.reads(),reads,'정상 저장 시 구글 시트를 추가 조회하지 않는다');
+ assert.equal(h.saves(),saves+1);
+ assert(data.roster.recipients.some(a=>a.id===data.contact.id&&a.phone==='01011112222'&&a.eligible));
+ assert.equal(data.roster.course.id,contact.courseId);assert.equal(data.roster.open,true);
+ assert(!data.roster.recipients.some(a=>a.id==='r3'));
+ const retry=await (await h.request('/api/surveys/admin/contacts',contact,cookie)).json();
+ assert.equal(retry.duplicate,true);assert.equal(h.saves(),saves+1);
+ assert.equal(retry.roster.recipients.filter(a=>a.id===data.contact.id).length,1);
 });

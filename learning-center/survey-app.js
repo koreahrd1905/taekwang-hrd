@@ -201,8 +201,12 @@
       try{
         const result=await post('admin/contacts',payload);
         contactFields.forEach(field=>field.value='');contactRequest=null;
-        filter.value='직접추가';search.value='';savingContact=false;lock(false);
-        await load();
+        // The server returns the roster only after the Sheets save succeeds.
+        // Apply it immediately instead of waiting for a second full read.
+        sequence++;metadata=result.roster;selected.clear();
+        if(messageCourse!==courseId){body.value=metadata.message;messageCourse=courseId;}
+        filter.value='직접추가';search.value='';renderRows();
+        status.textContent=metadata.open?'발송할 교육생을 선택해 주세요.':'현재 설문 접수가 종료되어 있습니다. 설문 접수를 연 뒤 명단을 새로고침하세요.';
         contactStatus.textContent=result.duplicate?'이미 저장된 명단입니다. 아래 직접추가 목록에서 확인하세요.':'저장했습니다. 아래 직접추가 목록에서 체크한 뒤 발송해 주세요.';
       }catch(error){contactStatus.textContent=error.message;}
       finally{savingContact=false;lock(false);contactSave.textContent='명단 저장';preview();}

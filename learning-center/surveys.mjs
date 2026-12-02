@@ -241,7 +241,8 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
         if (typeof body.requestId !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(body.requestId)) throw fail('저장 요청을 다시 작성하세요.');
         const contact = {id:'manual-'+body.requestId,courseId,...fields,createdAt:new Date().toISOString()};
         let savedContact,duplicate;
-        await storage.mutate(state => {
+        const started=performance.now();
+        const savedState=await storage.mutate(state => {
           if (!state.courses.some(c => c.id === courseId)) throw fail('교육과정을 찾을 수 없습니다.',404);
           state._surveys ||= {configs:[],responses:[]};
           state._surveys.contacts ||= [];
@@ -253,7 +254,14 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
           if (state._surveys.contacts.length >= 3000) throw fail('별도 명단 저장 한도에 도달했습니다.',409);
           state._surveys.contacts.push(contact);savedContact=contact;duplicate=false;
         }, latest => latest._surveys?.contacts?.some(a => a.id === contact.id && a.courseId === courseId && Object.keys(fields).every(key => a[key] === fields[key])));
-        invalidate();reply(res,200,{ok:true,duplicate,contact:savedContact});return true;
+        const course=savedState.courses.find(c=>c.id===courseId);
+        const roster={course:courseView(course,savedState),open:isOpen(savedState,course),
+          message:surveyInvitationText(course,origin || url.origin),recipients:surveyRecipients(savedState,courseId)};
+        // Return the committed roster directly. A second Sheets read delays the
+        // save confirmation without providing a stronger durability guarantee.
+        invalidate();
+        res.setHeader('Server-Timing','contact-save;dur='+(performance.now()-started).toFixed(1));
+        reply(res,200,{ok:true,duplicate,contact:savedContact,roster});return true;
       }
       if (url.pathname === '/api/surveys/admin/config') {
         if (typeof body.open !== 'boolean') throw fail('접수 상태를 확인해 주세요.');
