@@ -14,7 +14,7 @@ const seed = () => ({revision:1, courses:[
 ], apps:[{id:'a1',courseId:'weekend-b',status:'승인'}], instructors:[{id:'teacher',name:'검증 강사',company:'검증 연구소'}]});
 
 async function harness(t, initial = seed(), smsMode = 'success') {
-  let state = initial, failAfterSave = false, conflict = false, saves = 0, reads = 0;
+  let state = initial, failAfterSave = false, conflict = false, saves = 0, reads = 0, heldRead = null,failSave=false;
   const smsCalls=[],uploads=[];
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hrd-survey-'));
   const env = {GOOGLE_SHEETS_WEB_APP_URL:'https://script.google.com/macros/s/test/exec',
@@ -36,10 +36,11 @@ async function harness(t, initial = seed(), smsMode = 'success') {
     }
     const envelope=JSON.parse(options.body);
     const {action,payload}=JSON.parse(Buffer.from(envelope.body,'base64').toString());
-    if(action==='admin'){reads++;return Response.json({ok:true,data:structuredClone(state)});}
+    if(action==='admin'){reads++;const snapshot=structuredClone(state);if(heldRead){const gate=heldRead;heldRead=null;gate.started();await gate.waiting;}return Response.json({ok:true,data:snapshot});}
     if(action==='public')return Response.json({ok:true,data:{courses:state.courses,instructors:[],counts:{}}});
     assert.equal(action,'save');
     saves++;
+    if(failSave){failSave=false;return Response.json({ok:false,status:503,error:'mock Sheets save unavailable'});}
     if(conflict){conflict=false;state={...state,revision:state.revision+1,apps:[...state.apps,{id:'concurrent',courseId:'weekend-b',status:'승인'}]};}
     if(payload.revision!==state.revision)return Response.json({ok:false,status:409,error:'revision conflict'});
     state={...structuredClone(payload.state),revision:state.revision+1};
@@ -63,6 +64,7 @@ async function harness(t, initial = seed(), smsMode = 'success') {
     return response.headers.get('set-cookie').split(';')[0];
   };
   return {request,login,state:()=>state,smsCalls,uploads,saves:()=>saves,reads:()=>reads,disconnect(){failAfterSave=true;},conflict(){conflict=true;},
+    failSave(){failSave=true;},holdRead(){let release,started;const arrived=new Promise(resolve=>started=resolve),waiting=new Promise(resolve=>release=resolve);heldRead={started,waiting};return {arrived,release};},
     async restart(){await new Promise(resolve=>server.close(resolve));base=await start();}};
 }
 const response=(id='a'.repeat(32))=>({courseId:'weekend-b',responseId:id,version:1,
@@ -388,4 +390,41 @@ test('명단 저장은 추가 조회 없이 시트 쓰기 한 번으로 현재 �
  const retry=await (await h.request('/api/surveys/admin/contacts',contact,cookie)).json();
  assert.equal(retry.duplicate,true);assert.equal(h.saves(),saves+1);
  assert.equal(retry.roster.recipients.filter(a=>a.id===data.contact.id).length,1);
+});
+
+
+test('설문·추가명단 동시 저장을 한 번에 기록하고 직후 조회는 저장된 결과를 재사용한다',async t=>{
+ const h=await harness(t,smsState()),cookie=await h.login();
+ await h.request('/api/surveys/form?course=weekend-b');
+ const before=h.saves(),reads=h.reads();
+ const jobs=Array.from({length:4},(_,i)=>h.request('/api/surveys/submit',response((i+10).toString(16).padStart(32,'0'))));
+ for(let i=0;i<2;i++)jobs.push(h.request('/api/surveys/admin/contacts',{courseId:'weekend-b',requestId:'mixed-save-test-000'+i,name:'동시 저장'+i,company:'모의회사',department:'교육팀',phone:'0101111222'+i},cookie));
+ const results=await Promise.all(jobs);assert(results.every(r=>r.status===200));
+ assert.equal(h.state()._surveys.responses.length,4);assert.equal(h.state()._surveys.contacts.length,2);
+ assert.equal(h.saves()-before,1,'6건을 전체 저장 1회로 기록한다');
+ const summary=await (await h.request('/api/surveys/admin/results?course=weekend-b',null,cookie)).json();
+ const roster=await (await h.request('/api/surveys/admin/recipients?course=weekend-b',null,cookie)).json();
+ assert.equal(summary.count,4);assert.equal(roster.recipients.filter(a=>a.status==='직접추가').length,2);
+ assert.equal(h.reads(),reads,'저장 직후 새 화면을 위한 시트 재조회가 없다');
+});
+
+test('저장 전에 시작한 느린 조회가 저장 완료 후 최신 집계와 명단을 덮어쓰지 않는다',async t=>{
+ const h=await harness(t,smsState()),cookie=await h.login();
+ const gate=h.holdRead();
+ const reading=h.request('/api/surveys/admin/results?course=weekend-b',null,cookie);
+ await gate.arrived;
+ try{assert.equal((await h.request('/api/surveys/submit',response())).status,200);}finally{gate.release();}
+ const summary=await (await reading).json();assert.equal(summary.count,1);
+ const latest=await (await h.request('/api/surveys/admin/results?course=weekend-b',null,cookie)).json();assert.equal(latest.count,1);
+});
+
+test('묶음 시트 저장 실패 시 설문·명단 모두 성공으로 처리하지 않으며 같은 요청으로 재시도한다',async t=>{
+ const h=await harness(t,smsState()),cookie=await h.login();
+ await h.request('/api/surveys/form?course=weekend-b');
+ const contact={courseId:'weekend-b',requestId:'failed-batch-test-001',name:'모의',company:'회사',department:'부서',phone:'01033334444'};
+ h.failSave();
+ const results=await Promise.all([h.request('/api/surveys/submit',response()),h.request('/api/surveys/admin/contacts',contact,cookie)]);
+ assert(results.every(r=>r.status===503));assert.equal(h.state()._surveys?.responses?.length||0,0);assert.equal(h.state()._surveys?.contacts?.length||0,0);
+ const retried=await Promise.all([h.request('/api/surveys/submit',response()),h.request('/api/surveys/admin/contacts',contact,cookie)]);
+ assert(retried.every(r=>r.status===200));assert.equal(h.state()._surveys.responses.length,1);assert.equal(h.state()._surveys.contacts.length,1);
 });

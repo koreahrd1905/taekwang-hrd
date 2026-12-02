@@ -366,7 +366,7 @@
       if(event.origin===location.origin&&event.source===parent&&event.data?.type==='survey-active')active=event.data.active===true;
     });
     enabled(false); await share(); await refresh();
-    setInterval(()=>{if(active&&!busy&&!document.hidden)refresh();},10000);
+    setInterval(()=>{if(active&&!busy&&!document.hidden&&!document.getElementById('saveManualSurveyRecipient').disabled)refresh();},10000);
     document.addEventListener('visibilitychange',()=>{if(!document.hidden&&active&&!busy)refresh();});
   }
   (admin?dashboard():learner()).catch(error=>{

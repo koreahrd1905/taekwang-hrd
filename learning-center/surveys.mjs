@@ -104,31 +104,40 @@ export function surveySummary(state, courseId) {
 export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
   let cached = null, cachedAt = 0, pendingRead = null;
   let submissions = [], saving = false, flushTimer = null;
+  const remember = state => {
+    storage.remember(state);
+    if (!cached || state.revision >= cached.revision) {cached=state;cachedAt=Date.now();}
+    return cached;
+  };
   const read = async () => {
     if (cached && Date.now() - cachedAt < 8000) return cached;
     if (!pendingRead) pendingRead = storage.store.call('admin').then(state => {
-      storage.remember(state);
-      cached = state; cachedAt = Date.now(); return state;
+      // A read started before a completed save must not restore older data.
+      return remember(state);
     }).finally(() => { pendingRead = null; });
     return pendingRead;
   };
-  const invalidate = () => { cached = null; cachedAt = 0; };
   // Mobile participants often finish together. Commit a burst in one revision
   // instead of making each participant wait for all earlier Sheets round trips.
   async function flushSubmissions() {
     if (saving || !submissions.length) return;
     saving = true;
     const batch = submissions.splice(0, 100);
-    let outcomes = [], accepted = [];
+    let outcomes = [], checks = [];
     try {
-      await storage.mutate(async state => {
-        outcomes = []; accepted = [];
+      const savedState=await storage.mutate(async state => {
+        outcomes = []; checks = [];
         state._surveys ||= {configs: [], responses: []};
         state._surveys.responses ||= [];
         let changed = false;
         for (const item of batch) {
           const entry = item.entry;
           try {
+            if(item.change){
+              const updated=item.change(state);
+              outcomes.push({});checks.push(item.verifySaved);
+              changed=updated!==false || changed;continue;
+            }
             const course = state.courses.find(c => c.id === entry.courseId);
             if (!course) throw fail('교육과정을 찾을 수 없습니다.', 404);
             const existing = state._surveys.responses.find(r => r.id === entry.id);
@@ -137,7 +146,7 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
                   existing.application !== entry.application || existing.improvement !== entry.improvement) {
                 throw fail('이 브라우저에서 이미 응답했습니다.', 409);
               }
-              outcomes.push({duplicate: true}); accepted.push(entry.id); continue;
+              outcomes.push({duplicate: true}); checks.push(latest=>latest._surveys?.responses?.some(r=>r.id===entry.id)); continue;
             }
             if (!isOpen(state, course)) throw fail('현재 설문 접수가 종료되어 있습니다.', 409);
             if (state._surveys.responses.length >= 3000) throw fail('저장 한도에 도달했습니다. 교육 담당자에게 문의해 주세요.', 409);
@@ -146,13 +155,13 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
               state._surveys.sessions.push({...courseView(course,state),instructorId:course.instructorId || ''});
             }
             state._surveys.responses.push(entry);
-            outcomes.push({duplicate: false}); accepted.push(entry.id); changed = true;
+            outcomes.push({duplicate: false}); checks.push(latest=>latest._surveys?.responses?.some(r=>r.id===entry.id)); changed = true;
           } catch (error) { outcomes.push({error}); }
         }
         return changed;
-      }, latest => accepted.every(id => latest._surveys?.responses?.some(r => r.id === id)));
-      invalidate();
-      batch.forEach((item, i) => outcomes[i].error ? item.reject(outcomes[i].error) : item.resolve(outcomes[i]));
+      }, latest => checks.every(check=>check(latest)));
+      remember(savedState);
+      batch.forEach((item, i) => outcomes[i].error ? item.reject(outcomes[i].error) : item.resolve({...outcomes[i],state:savedState}));
     } catch (error) { batch.forEach(item => item.reject(error)); }
     finally {
       saving = false;
@@ -164,11 +173,15 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
       flushTimer = null; flushSubmissions();
     }, 25);
   }
-  const enqueue = entry => new Promise((resolve, reject) => {
+  const enqueueJob = job => new Promise((resolve, reject) => {
     if (submissions.length >= 200) { reject(fail('응답이 몰리고 있습니다. 잠시 후 다시 제출해 주세요.', 503)); return; }
-    submissions.push({entry, resolve, reject});
+    submissions.push({...job, resolve, reject});
     if (!saving) scheduleFlush();
   });
+  const enqueue = entry => enqueueJob({entry});
+  // Contacts and anonymous responses share one committed revision when they
+  // arrive together, rather than waiting for independent full-state writes.
+  const enqueueChange = (change,verifySaved) => enqueueJob({change,verifySaved});
   return {async handle(req, res, url) {
     if (!url.pathname.startsWith('/api/surveys/')) return false;
     try {
@@ -242,7 +255,7 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
         const contact = {id:'manual-'+body.requestId,courseId,...fields,createdAt:new Date().toISOString()};
         let savedContact,duplicate;
         const started=performance.now();
-        const savedState=await storage.mutate(state => {
+        const {state:savedState}=await enqueueChange(state => {
           if (!state.courses.some(c => c.id === courseId)) throw fail('교육과정을 찾을 수 없습니다.',404);
           state._surveys ||= {configs:[],responses:[]};
           state._surveys.contacts ||= [];
@@ -253,25 +266,24 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
           }
           if (state._surveys.contacts.length >= 3000) throw fail('별도 명단 저장 한도에 도달했습니다.',409);
           state._surveys.contacts.push(contact);savedContact=contact;duplicate=false;
-        }, latest => latest._surveys?.contacts?.some(a => a.id === contact.id && a.courseId === courseId && Object.keys(fields).every(key => a[key] === fields[key])));
+        }, latest => latest._surveys?.contacts?.some(a => a.id === savedContact?.id && a.courseId === courseId && Object.keys(fields).every(key => a[key] === fields[key])));
         const course=savedState.courses.find(c=>c.id===courseId);
         const roster={course:courseView(course,savedState),open:isOpen(savedState,course),
           message:surveyInvitationText(course,origin || url.origin),recipients:surveyRecipients(savedState,courseId)};
         // Return the committed roster directly. A second Sheets read delays the
         // save confirmation without providing a stronger durability guarantee.
-        invalidate();
         res.setHeader('Server-Timing','contact-save;dur='+(performance.now()-started).toFixed(1));
         reply(res,200,{ok:true,duplicate,contact:savedContact,roster});return true;
       }
       if (url.pathname === '/api/surveys/admin/config') {
         if (typeof body.open !== 'boolean') throw fail('접수 상태를 확인해 주세요.');
-        await storage.mutate(async state => {
+        const savedState=await storage.mutate(async state => {
           if (!state.courses.some(c => c.id === courseId)) throw fail('교육과정을 찾을 수 없습니다.', 404);
           state._surveys ||= {configs: [], responses: []};
           state._surveys.configs = (state._surveys.configs || []).filter(c => c.courseId !== courseId);
           state._surveys.configs.push({courseId, open: body.open});
         });
-        invalidate(); reply(res, 200, {ok: true}); return true;
+        remember(savedState); reply(res, 200, {ok: true}); return true;
       }
       if (url.pathname !== '/api/surveys/submit') throw fail('요청 경로를 찾을 수 없습니다.', 404);
       if (body.version !== SURVEY_VERSION || !Array.isArray(body.ratings) ||
