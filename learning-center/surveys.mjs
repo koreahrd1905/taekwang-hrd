@@ -1,0 +1,181 @@
+import crypto from 'node:crypto';
+
+export const SURVEY_VERSION = 1;
+export const SURVEY_QUESTIONS = [
+  '이번 교육에 전반적으로 만족한다.',
+  '교육 내용은 나의 학습 목적과 기대에 부합했다.',
+  '강사는 내용을 이해하기 쉽게 설명했다.',
+  '실습과 예제는 도구의 사용법을 익히는 데 도움이 되었다.',
+  '교육의 진행 속도는 적절했다.',
+  '교육 운영시간(4시간)은 적절했다.',
+  '교육을 통해 배운 기능을 스스로 활용할 자신이 생겼다.',
+  '배운 내용을 실제 업무에 활용할 수 있을 것 같다.',
+  '교육 장소와 실습 환경에 만족한다.'
+];
+export const SURVEY_TEXT_QUESTIONS = [
+  '배운 내용 중 업무에 가장 먼저 활용하고 싶은 것은 무엇입니까?',
+  '교육에서 개선하거나 추가했으면 하는 내용은 무엇입니까?'
+];
+const fail = (message, status = 400) => Object.assign(new Error(message), {status});
+const defaultCourse = c => c?.date === '2026-12-12' && /주말\s*B과정/.test(c.title);
+const configFor = (state, id) => state._surveys?.configs?.find(c => c.courseId === id);
+const isOpen = (state, course) => configFor(state, course.id)?.open ?? defaultCourse(course);
+const courseView = (c, state) => ({id: c.id, title: c.title, date: c.date, capacity: c.capacity,
+  instructor: state.instructors.find(i => i.id === c.instructorId)?.name || '미등록'});
+
+export function surveySummary(state, courseId) {
+  const course = state.courses.find(c => c.id === courseId);
+  if (!course) throw fail('교육과정을 찾을 수 없습니다.', 404);
+  const responses = (state._surveys?.responses || []).filter(r => r.courseId === courseId);
+  const questions = SURVEY_QUESTIONS.map((text, index) => {
+    const counts = [0, 0, 0, 0, 0];
+    for (const response of responses) counts[response.ratings[index] - 1]++;
+    const total = counts.reduce((sum, count) => sum + count, 0);
+    return {text, counts, average: total ? counts.reduce((sum, count, i) => sum + count * (i + 1), 0) / total : null,
+      positive: total ? (counts[3] + counts[4]) / total * 100 : null};
+  });
+  const approved = state.apps.filter(a => a.courseId === courseId && a.status === '승인' &&
+    a.cancellationRequest?.state !== 'completed').length;
+  return {course: courseView(course, state), open: isOpen(state, course), count: responses.length, approved,
+    questions, textQuestions: SURVEY_TEXT_QUESTIONS,
+    overall: questions[0].average, applicability: questions[7].average,
+    comments: responses.map(r => ({submittedAt: r.submittedAt, application: r.application, improvement: r.improvement})),
+    responses: responses.map(({submittedAt, ratings, application, improvement}) => ({submittedAt, ratings, application, improvement})),
+    updatedAt: new Date().toISOString()};
+}
+
+export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
+  let cached = null, cachedAt = 0, pendingRead = null;
+  let submissions = [], saving = false, flushTimer = null;
+  const read = async () => {
+    if (cached && Date.now() - cachedAt < 8000) return cached;
+    if (!pendingRead) pendingRead = storage.store.call('admin').then(state => {
+      cached = state; cachedAt = Date.now(); return state;
+    }).finally(() => { pendingRead = null; });
+    return pendingRead;
+  };
+  const invalidate = () => { cached = null; cachedAt = 0; };
+  // Mobile participants often finish together. Commit a burst in one revision
+  // instead of making each participant wait for all earlier Sheets round trips.
+  async function flushSubmissions() {
+    if (saving || !submissions.length) return;
+    saving = true;
+    const batch = submissions.splice(0, 100);
+    let outcomes = [], accepted = [];
+    try {
+      await storage.mutate(async state => {
+        outcomes = []; accepted = [];
+        state._surveys ||= {configs: [], responses: []};
+        state._surveys.responses ||= [];
+        let changed = false;
+        for (const item of batch) {
+          const entry = item.entry;
+          try {
+            const course = state.courses.find(c => c.id === entry.courseId);
+            if (!course) throw fail('교육과정을 찾을 수 없습니다.', 404);
+            const existing = state._surveys.responses.find(r => r.id === entry.id);
+            if (existing) {
+              if (JSON.stringify(existing.ratings) !== JSON.stringify(entry.ratings) ||
+                  existing.application !== entry.application || existing.improvement !== entry.improvement) {
+                throw fail('이 브라우저에서 이미 응답했습니다.', 409);
+              }
+              outcomes.push({duplicate: true}); accepted.push(entry.id); continue;
+            }
+            if (!isOpen(state, course)) throw fail('현재 설문 접수가 종료되어 있습니다.', 409);
+            if (state._surveys.responses.length >= 3000) throw fail('저장 한도에 도달했습니다. 교육 담당자에게 문의해 주세요.', 409);
+            state._surveys.responses.push(entry);
+            outcomes.push({duplicate: false}); accepted.push(entry.id); changed = true;
+          } catch (error) { outcomes.push({error}); }
+        }
+        return changed;
+      }, latest => accepted.every(id => latest._surveys?.responses?.some(r => r.id === id)));
+      invalidate();
+      batch.forEach((item, i) => outcomes[i].error ? item.reject(outcomes[i].error) : item.resolve(outcomes[i]));
+    } catch (error) { batch.forEach(item => item.reject(error)); }
+    finally {
+      saving = false;
+      if (submissions.length) scheduleFlush();
+    }
+  }
+  function scheduleFlush() {
+    if (!flushTimer) flushTimer = setTimeout(() => {
+      flushTimer = null; flushSubmissions();
+    }, 200);
+  }
+  const enqueue = entry => new Promise((resolve, reject) => {
+    if (submissions.length >= 200) { reject(fail('응답이 몰리고 있습니다. 잠시 후 다시 제출해 주세요.', 503)); return; }
+    submissions.push({entry, resolve, reject});
+    if (!saving) scheduleFlush();
+  });
+  return {async handle(req, res, url) {
+    if (!url.pathname.startsWith('/api/surveys/')) return false;
+    try {
+      if (!storage.store.configured) throw fail('설문 저장소 연결을 확인해 주세요.', 503);
+      const admin = url.pathname.startsWith('/api/surveys/admin');
+      if (admin) {
+        await adminAuth.ensureReady();
+        if (!adminAuth.authenticated(req)) throw fail('관리자 로그인 후 이용하세요.', 401);
+      }
+      const id = url.searchParams.get('course') || '';
+      if (req.method === 'GET') {
+        const state = await read();
+        if (url.pathname === '/api/surveys/admin/courses') {
+          reply(res, 200, {courses: state.courses.map(c => ({...courseView(c, state), open: isOpen(state, c)}))});
+          return true;
+        }
+        const course = state.courses.find(c => c.id === id);
+        if (!course) throw fail('교육과정을 찾을 수 없습니다.', 404);
+        if (url.pathname === '/api/surveys/admin/results') reply(res, 200, surveySummary(state, id));
+        else if (url.pathname === '/api/surveys/form') reply(res, 200, {
+          course: courseView(course, state), open: isOpen(state, course), version: SURVEY_VERSION,
+          questions: SURVEY_QUESTIONS, textQuestions: SURVEY_TEXT_QUESTIONS
+        });
+        else throw fail('요청 경로를 찾을 수 없습니다.', 404);
+        return true;
+      }
+      if (req.method !== 'POST') throw fail('지원하지 않는 요청입니다.', 405);
+      if (req.headers.origin && req.headers.origin !== (origin || url.origin)) throw fail('같은 사이트에서 응답해 주세요.', 403);
+      if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) throw fail('JSON 요청만 허용합니다.', 415);
+      const chunks = []; let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > 12000) throw fail('응답 내용이 너무 깁니다.', 413);
+        chunks.push(chunk);
+      }
+      let body;
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+      catch { throw fail('응답 형식을 확인해 주세요.'); }
+      if (!body || typeof body !== 'object') throw fail('응답 형식을 확인해 주세요.');
+      const courseId = body.courseId;
+      if (typeof courseId !== 'string' || courseId.length > 100) throw fail('교육과정을 확인해 주세요.');
+      if (url.pathname === '/api/surveys/admin/config') {
+        if (typeof body.open !== 'boolean') throw fail('접수 상태를 확인해 주세요.');
+        await storage.mutate(async state => {
+          if (!state.courses.some(c => c.id === courseId)) throw fail('교육과정을 찾을 수 없습니다.', 404);
+          state._surveys ||= {configs: [], responses: []};
+          state._surveys.configs = (state._surveys.configs || []).filter(c => c.courseId !== courseId);
+          state._surveys.configs.push({courseId, open: body.open});
+        });
+        invalidate(); reply(res, 200, {ok: true}); return true;
+      }
+      if (url.pathname !== '/api/surveys/submit') throw fail('요청 경로를 찾을 수 없습니다.', 404);
+      if (body.version !== SURVEY_VERSION || !Array.isArray(body.ratings) ||
+          body.ratings.length !== SURVEY_QUESTIONS.length ||
+          body.ratings.some(r => !Number.isInteger(r) || r < 1 || r > 5)) throw fail('모든 평가 문항에 1~5점을 선택해 주세요.');
+      if (typeof body.responseId !== 'string' || !/^[a-f0-9]{32}$/.test(body.responseId)) throw fail('응답 식별자를 확인해 주세요.');
+      const text = key => {
+        const value = body[key] ?? '';
+        if (typeof value !== 'string' || value.length > 1000) throw fail('서술형 응답은 1,000자 이내로 입력해 주세요.');
+        return value.trim();
+      };
+      const entry = {id: crypto.createHash('sha256').update(courseId + ':' + body.responseId).digest('hex'),
+        courseId, version: SURVEY_VERSION, ratings: body.ratings,
+        application: text('application'), improvement: text('improvement'), submittedAt: new Date().toISOString()};
+      const result = await enqueue(entry);
+      reply(res, 200, {ok: true, duplicate: result.duplicate}); return true;
+    } catch (error) {
+      reply(res, error.status || 503, {error: error.message || '설문 처리 중 오류가 발생했습니다.'});
+      return true;
+    }
+  }};
+}

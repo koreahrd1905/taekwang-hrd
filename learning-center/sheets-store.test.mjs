@@ -92,3 +92,14 @@ test('취소완료 저장 응답 JSON이 끊겨도 다른 신청 변경을 보�
  const saved=await store.call('save',{revision:7,state},{verifySaved:record=>record.apps.find(a=>a.id==='a1')?.cancellationRequest?.state==='completed'&&record.cancellationHistory.some(a=>a.id==='a1')});
  assert.equal(saved.revision,9);assert(saved.recoveredState.apps.some(a=>a.id==='concurrent'));assert.deepEqual(calls,['save','admin']);
 });
+
+test('기존 Apps Script는 설문 확장 데이터를 영구 보존하며 공개 조회에서 제외한다',()=>{
+ const {call}=gas(),state=initial();
+ state._surveys={configs:[{courseId:'c1',open:true}],responses:[{id:'anonymous-test',courseId:'c1',ratings:Array(9).fill(5),application:'업무 적용',improvement:''}]};
+ assert.equal(call('save',{revision:1,state}).ok,true);
+ assert.deepEqual(JSON.parse(JSON.stringify(call('admin').data._surveys)),state._surveys);
+ assert(!('_surveys' in call('public').data));
+ const application={id:'survey-preserve-app',courseId:'c1',name:'모의',employeeId:'T1',company:'회사',department:'교육팀',email:'test@example.com',phone:'01012345678'};
+ assert.equal(call('apply',{application}).ok,true);
+ assert.equal(call('admin').data._surveys.responses.length,1);
+});

@@ -1,0 +1,214 @@
+(() => {
+  'use strict';
+  const app = document.getElementById('surveyApp');
+  const params = new URLSearchParams(location.search);
+  const admin = params.get('admin') === '1';
+  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const date = value => value ? new Date(value).toLocaleString('ko-KR', {timeZone:'Asia/Seoul'}) : '';
+  const score = value => value === null ? '—' : Number(value).toFixed(2);
+  const labels = ['전혀 그렇지 않다','그렇지 않다','보통이다','그렇다','매우 그렇다'];
+  const readLocal = key => { try { return localStorage.getItem(key); } catch { return null; } };
+  const writeLocal = (key, value) => { try { localStorage.setItem(key, value); } catch {} };
+  async function api(path, options = {}) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 110000);
+    try {
+      const response = await fetch('/api/surveys/' + path, {...options, signal:controller.signal, cache:'no-store'});
+      const data = await response.json();
+      if (!response.ok) throw Object.assign(Error(data.error || '요청을 처리하지 못했습니다.'), {status:response.status});
+      return data;
+    } catch (error) {
+      if (error.name === 'AbortError') throw Error('연결이 지연되고 있습니다. 입력 내용은 유지됩니다. 다시 시도해 주세요.');
+      throw error;
+    } finally { clearTimeout(timeout); }
+  }
+  const post = (path, data) => api(path, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+  function download(blob, filename) {
+    const url = URL.createObjectURL(blob), link = document.createElement('a');
+    link.href = url; link.download = filename; link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+  async function learner() {
+    const courseId = params.get('course');
+    if (!courseId) throw Error('교육 담당자가 안내한 과정별 설문 링크 또는 QR로 접속해 주세요.');
+    const data = await api('form?course=' + encodeURIComponent(courseId));
+    document.title = '교육 만족도 설문 | ' + data.course.title;
+    const prefix = 'hrd-survey-v1-' + courseId;
+    let responseId = readLocal(prefix + '-id');
+    if (!/^[a-f0-9]{32}$/.test(responseId || '')) {
+      responseId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2,'0')).join('');
+      writeLocal(prefix + '-id', responseId);
+    }
+    const heading = '<div class="surface"><p class="brand">태광러닝센터</p><h1>교육 만족도 설문</h1><p><strong>' +
+      esc(data.course.title) + '</strong></p><p class="muted">교육일 ' + esc(data.course.date) + ' · 강사 ' + esc(data.course.instructor) + ' · 응답 약 3분</p></div>';
+    const complete = () => {
+      app.innerHTML = heading + '<section class="surface" role="status"><h2>응답이 저장되었습니다.</h2><p>참여해 주셔서 감사합니다. 의견은 앞으로의 교육 개선에 활용하겠습니다.</p><a class="button" href="/">교육 과정 목록</a></section>';
+    };
+    if (readLocal(prefix + '-done') === '1') { complete(); return; }
+    if (!data.open) {
+      app.innerHTML = heading + '<section class="surface"><h2>현재 설문 접수가 종료되어 있습니다.</h2><p>교육 담당자의 안내를 확인해 주세요.</p></section>';
+      return;
+    }
+    app.innerHTML = heading + '<form class="surface" id="responseForm"><p class="notice">익명으로 응답합니다. 이름·사번·이메일·휴대폰 번호를 입력하지 마세요. 서술 의견에도 개인을 식별할 수 있는 내용은 적지 말아 주세요.</p><p class="muted">평가 문항은 필수이며, 서술형은 선택입니다. 1점 전혀 그렇지 않다 ~ 5점 매우 그렇다</p>' +
+      data.questions.map((q, i) => '<fieldset><legend>' + esc(q) + ' <span class="required">필수</span></legend><div class="rating">' +
+        labels.map((label,j) => '<label><input type="radio" name="q' + i + '" value="' + (j+1) + '" required><span><b>' + (j+1) + '</b>' + label + '</span></label>').join('') + '</div></fieldset>').join('') +
+      data.textQuestions.map((q,i) => '<label class="text-question" for="comment' + i + '">' + esc(q) + ' <span class="muted">선택</span></label><textarea id="comment' + i + '" name="' + (i ? 'improvement' : 'application') + '" maxlength="1000" placeholder="1,000자 이내"></textarea>').join('') +
+      '<div class="submit-row"><p id="submitStatus" role="status" aria-live="polite"></p><button class="primary" id="submitResponse">응답 제출</button></div></form>';
+    const form = document.getElementById('responseForm'), status = document.getElementById('submitStatus');
+    let draft = {};
+    try { draft = JSON.parse(readLocal(prefix + '-draft') || '{}'); } catch {}
+    for (const input of form.querySelectorAll('input,textarea')) {
+      if (input.type === 'radio') input.checked = draft[input.name] === input.value;
+      else input.value = draft[input.name] || '';
+    }
+    const snapshot = () => Object.fromEntries(new FormData(form));
+    form.addEventListener('input', () => writeLocal(prefix + '-draft', JSON.stringify(snapshot())));
+    let submitting = false;
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (submitting || !form.reportValidity()) return;
+      submitting = true;
+      const button = document.getElementById('submitResponse');
+      button.disabled = true; button.textContent = '응답 저장 중…';
+      status.textContent = '저장이 완료될 때까지 잠시 기다려 주세요.';
+      const values = snapshot();
+      try {
+        await post('submit', {courseId, responseId, version:data.version,
+          ratings:data.questions.map((_,i) => Number(values['q'+i])), application:values.application, improvement:values.improvement});
+        writeLocal(prefix + '-done', '1'); writeLocal(prefix + '-draft', '{}'); complete();
+      } catch (error) {
+        status.className = 'error'; status.textContent = error.message;
+        button.disabled = false; button.textContent = '응답 제출'; submitting = false;
+      }
+    };
+  }
+  function metrics(data) {
+    return '<div class="metrics">' + [
+      ['응답 수',data.count,'건'],['전체 만족도',score(data.overall),'/ 5점'],
+      ['업무 활용 가능성',score(data.applicability),'/ 5점'],
+      ['응답률',data.approved ? (data.count/data.approved*100).toFixed(1) : '—','%']
+    ].map(([label,value,unit]) => '<div class="metric"><span>'+label+'</span><strong>'+value+' <small>'+unit+'</small></strong></div>').join('') +
+      '</div><p class="muted">응답률은 현재 승인 인원 '+data.approved+'명 기준입니다. 익명 응답이므로 개인별 참여 여부는 확인하지 않습니다.</p>';
+  }
+  function results(data, report = false) {
+    return metrics(data) + '<section class="surface"><h2>문항별 평가</h2>' +
+      (!data.count ? '<p class="notice">아직 응답이 없습니다. 접수된 응답부터 집계합니다.</p>' : '') +
+      '<div class="table-scroll"><table><thead><tr><th>평가 문항</th><th>평균 / 5점</th><th>긍정 응답률</th></tr></thead><tbody>' +
+      data.questions.map(q => '<tr><td>'+esc(q.text)+'</td><td>'+score(q.average)+'</td><td>'+(q.positive===null?'—':q.positive.toFixed(1)+'%')+'</td></tr>').join('') +
+      '</tbody></table></div><p class="muted">긍정 응답률은 4점·5점 응답의 비율입니다. 전체 만족도는 첫 번째 문항의 평균입니다.</p></section>' +
+      '<section class="surface '+(report?'print-break':'')+'"><h2>점수별 응답 분포</h2><div class="results-grid">' +
+      data.questions.map(q => '<article class="question-chart"><h3>'+esc(q.text)+'</h3><div class="chart-meta">평균 '+score(q.average)+' / 5점</div>' +
+        q.counts.map((n,i) => '<div class="bar-row"><span>'+(i+1)+'점</span><div class="bar-track" aria-hidden="true"><div class="bar score-'+(i+1)+'" style="width:'+(data.count?n/data.count*100:0)+'%"></div></div><span>'+n+'명 · '+(data.count?Math.round(n/data.count*100):0)+'%</span></div>').join('') + '</article>').join('') +
+      '</div></section><section class="surface '+(report?'print-break':'')+'"><h2>서술 의견</h2>' +
+      data.textQuestions.map((question,i) => '<h3>'+esc(question)+'</h3>' +
+        (data.comments.filter(c => i?c.improvement:c.application).map(c => '<div class="comment-item">'+esc(i?c.improvement:c.application)+'</div>').join('') || '<p class="muted">등록된 의견이 없습니다.</p>')).join('') +
+      '<p class="muted">서술 의견은 응답 원문입니다. 보고자료를 배포하기 전 개인정보 포함 여부를 검토해 주세요.</p></section>';
+  }
+  function csv(data) {
+    const safe = value => '"' + String(value ?? '').replace(/^[=+\-@\t\r]/, "'$&").replace(/"/g, '""') + '"';
+    const rows = [['응답일시(KST)',...data.questions.map(q=>q.text),...data.textQuestions],
+      ...data.responses.map(r => [date(r.submittedAt),...r.ratings,r.application,r.improvement])];
+    download(new Blob(['\uFEFF'+rows.map(row=>row.map(safe).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}), '교육만족도_응답데이터.csv');
+  }
+  let qrLoader;
+  function loadQr() {
+    return qrLoader ||= new Promise((resolve,reject) => {
+      if (window.qrcode) { resolve(window.qrcode); return; }
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js';
+      script.onload = () => resolve(window.qrcode);
+      script.onerror = () => { qrLoader = null; reject(Error('QR 생성 파일을 불러오지 못했습니다. 접속 주소를 이용하거나 새로고침해 주세요.')); };
+      document.head.append(script);
+    });
+  }
+  async function drawQr(canvas, url) {
+    const factory = await loadQr(), qr = factory(0,'M'); qr.addData(url); qr.make();
+    const count = qr.getModuleCount(), unit = 16, size = (count+8)*unit;
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext('2d'); ctx.fillStyle='#fff'; ctx.fillRect(0,0,size,size); ctx.fillStyle='#000';
+    for(let row=0;row<count;row++) for(let col=0;col<count;col++) if(qr.isDark(row,col)) ctx.fillRect((col+4)*unit,(row+4)*unit,unit,unit);
+  }
+  async function dashboard() {
+    document.body.classList.add('admin');
+    document.title = '교육 만족도 결과 | 태광러닝센터';
+    const list = await api('admin/courses');
+    if (!list.courses.length) throw Error('등록된 교육과정이 없습니다.');
+    const selected = params.get('course') || list.courses.find(c => c.date==='2026-12-12' && /주말\s*B과정/.test(c.title))?.id || list.courses[0].id;
+    app.innerHTML = '<section class="surface no-print"><p class="brand">태광러닝센터 · 관리자</p><h1>교육 만족도</h1><label for="surveyCourse">교육과정 선택</label><select id="surveyCourse">' +
+      list.courses.map(c=>'<option value="'+esc(c.id)+'" '+(c.id===selected?'selected':'')+'>'+esc(c.title)+' · '+esc(c.date)+'</option>').join('') +
+      '</select><div class="toolbar"><button id="refreshResults">새로고침</button><button id="toggleSurvey">접수 상태 확인 중</button><button id="reportPrint">브리핑 PDF·인쇄</button><button id="reportDownload">브리핑 다운로드</button><button id="dataDownload">응답 데이터 CSV</button></div><p class="status-line" id="resultsStatus" role="status"></p>' +
+      '<div class="share-grid"><canvas id="surveyQr" role="img" aria-label="모바일 설문 접속 QR"></canvas><div><strong>모바일 설문 접속</strong><a id="surveyLink" class="share-link" target="_blank" rel="noopener"></a><div class="toolbar"><button id="copySurveyLink">주소 복사</button><button id="downloadQr">QR 다운로드</button></div><p id="qrStatus" class="muted"></p></div></div></section><div id="surveyResults"></div>';
+    const select = document.getElementById('surveyCourse'), status = document.getElementById('resultsStatus');
+    let data = null, sequence = 0, busy = false, active = true, qrReady = false;
+    const reportButtons = ['reportPrint','reportDownload','dataDownload'];
+    const enabled = value => reportButtons.forEach(id=>document.getElementById(id).disabled=!value);
+    const share = async () => {
+      qrReady = false;
+      const id = select.value, url = location.origin+'/survey?course='+encodeURIComponent(id);
+      const link = document.getElementById('surveyLink'); link.href=url; link.textContent=url;
+      const canvas=document.getElementById('surveyQr'); canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
+      document.getElementById('downloadQr').disabled=true;
+      try { await drawQr(canvas,url); if(id!==select.value)return; qrReady=true; document.getElementById('downloadQr').disabled=false; document.getElementById('qrStatus').textContent='갤럭시·아이폰 기본 카메라로 스캔해 주세요.'; }
+      catch(error){document.getElementById('qrStatus').textContent=error.message;}
+    };
+    const refresh = async () => {
+      const id=select.value, request=++sequence;
+      busy=true;
+      status.textContent='결과를 불러오고 있습니다.';
+      try {
+        const result=await api('admin/results?course='+encodeURIComponent(id));
+        if(request!==sequence || id!==select.value)return;
+        data=result;
+        document.getElementById('surveyResults').innerHTML='<section class="surface"><h2>'+esc(data.course.title)+'</h2><p class="muted">교육일 '+esc(data.course.date)+' · 강사 '+esc(data.course.instructor)+'</p></section>'+results(data);
+        document.getElementById('toggleSurvey').textContent=data.open?'설문 접수 종료':'설문 접수 열기';
+        status.textContent='집계 '+date(data.updatedAt)+' · 10초 간격 갱신 · '+(data.open?'접수 중':'접수 종료');
+        enabled(true);
+      } catch(error) {
+        if(request!==sequence)return;
+        status.textContent=error.message+' 최근 성공한 집계가 표시될 수 있습니다.';
+        if(error.status===401){data=null;document.getElementById('surveyResults').innerHTML='';enabled(false);active=false;}
+      } finally { if(request===sequence)busy=false; }
+    };
+    select.onchange=()=>{data=null;enabled(false);document.getElementById('surveyResults').innerHTML='';share();refresh();};
+    document.getElementById('refreshResults').onclick=refresh;
+    document.getElementById('toggleSurvey').onclick=async()=>{
+      if(!data || busy)return;
+      if(!confirm(data.open?'현재 과정의 설문 접수를 종료하시겠습니까?':'현재 과정의 설문 접수를 시작하시겠습니까?'))return;
+      const button=document.getElementById('toggleSurvey');button.disabled=true;
+      try { await post('admin/config',{courseId:select.value,open:!data.open}); await refresh(); }
+      catch(error){status.textContent=error.message;}
+      finally{button.disabled=false;}
+    };
+    document.getElementById('copySurveyLink').onclick=async()=>{
+      try{await navigator.clipboard.writeText(document.getElementById('surveyLink').href);document.getElementById('qrStatus').textContent='주소를 복사했습니다.';}
+      catch{document.getElementById('qrStatus').textContent='위 접속 주소를 길게 누르거나 선택해서 복사해 주세요.';}
+    };
+    document.getElementById('downloadQr').onclick=()=>{
+      if(qrReady)document.getElementById('surveyQr').toBlob(blob=>{if(blob)download(blob,'교육만족도_설문QR.png');},'image/png');
+    };
+    const report = async print => {
+      if(!data)return;
+      const snapshot=data, popup=print?window.open('','_blank'):null;
+      if(print&&!popup){status.textContent='브라우저에서 팝업을 허용해 주세요.';return;}
+      try {
+        const response=await fetch('/survey.css');if(!response.ok)throw Error('보고서 스타일을 불러오지 못했습니다.');
+        const css=await response.text();
+        const html='<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>교육 만족도 결과 브리핑</title><style>'+css+'</style><body><main class="survey-shell"><div class="no-print toolbar"><button onclick="window.print()">PDF 저장·인쇄</button></div><section class="surface"><p class="brand">태광러닝센터 · 교육 결과 브리핑</p><h1>'+esc(snapshot.course.title)+'</h1><p>교육일 '+esc(snapshot.course.date)+' · 강사 '+esc(snapshot.course.instructor)+' · 정원 '+esc(snapshot.course.capacity)+'명</p><p>집계 기준 '+esc(date(snapshot.updatedAt))+' · 5점 척도 9문항 · 서술형 2문항</p></section>'+results(snapshot,true)+'</main></body></html>';
+        if(print){popup.document.write(html);popup.document.close();popup.focus();setTimeout(()=>popup.print(),300);}
+        else download(new Blob([html],{type:'text/html;charset=utf-8'}),'교육만족도_결과브리핑.html');
+      }catch(error){if(popup)popup.close();status.textContent=error.message;}
+    };
+    document.getElementById('reportPrint').onclick=()=>report(true);
+    document.getElementById('reportDownload').onclick=()=>report(false);
+    document.getElementById('dataDownload').onclick=()=>{if(data)csv(data);};
+    window.addEventListener('message',event=>{
+      if(event.origin===location.origin&&event.source===parent&&event.data?.type==='survey-active')active=event.data.active===true;
+    });
+    enabled(false); await share(); await refresh();
+    setInterval(()=>{if(active&&!busy&&!document.hidden)refresh();},10000);
+    document.addEventListener('visibilitychange',()=>{if(!document.hidden&&active&&!busy)refresh();});
+  }
+  (admin?dashboard():learner()).catch(error=>{
+    app.innerHTML='<section class="surface"><p class="brand">태광러닝센터</p><h1>안내</h1><p class="error">'+esc(error.message)+'</p><button onclick="location.reload()">다시 불러오기</button> <a class="button" href="/">태광러닝센터</a></section>';
+  });
+})();
