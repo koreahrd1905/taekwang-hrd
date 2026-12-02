@@ -250,17 +250,20 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
    get innerHTML(){return this.html||'';},querySelectorAll(){return this.children;}});
   return nodes.get(id);
  };
- let sent=null,resolveRead,rosterReads=0,contactFailure=false;
+ let sent=null,resolveRead,rosterReads=0,contactFailure=false,smsUncertain=false,nextId=0;
+ const sentRequests=[];
  const loaded=new Promise(resolve=>{resolveRead=resolve;});
  const metadata={open:true,message:'설문 주소',recipients:[
   {id:'one',name:'모의1',employeeId:'T1',company:'회사',department:'부서',phone:'01012345678',status:'승인',eligible:true},
   {id:'two',name:'모의2',employeeId:'T2',company:'회사',department:'부서',phone:'01087654321',status:'신청완료',eligible:true}
  ]};
  const context={document:{getElementById:node},location:{search:'?admin=1'},URLSearchParams,AbortController,TextEncoder,setTimeout,clearTimeout,confirm:()=>true,
-  crypto:{randomUUID:()=> 'survey-browser-test-001'},fetch:async(url,options)=>{
+  crypto:{randomUUID:()=> 'survey-browser-test-'+(++nextId)},fetch:async(url,options)=>{
    if(url.includes('admin/contacts')){if(contactFailure)return Response.json({error:'모의 저장 실패'},{status:503});const data=JSON.parse(options.body);const contact={...data,id:'manual-ui-test',status:'직접추가',eligible:true};metadata.recipients.push(contact);return Response.json({ok:true,contact,roster:metadata});}
    if(url.includes('admin/recipients')){rosterReads++;resolveRead();return Response.json(metadata);}
-   sent={url,options,body:JSON.parse(options.body)};return Response.json({accepted:1,failed:0,groupId:'mock-ui'});
+   sent={url,options,body:JSON.parse(options.body)};sentRequests.push(sent);
+   if(smsUncertain)throw new TypeError('모의 발송 통신 단절');
+   return Response.json({accepted:1,failed:0,groupId:'mock-ui'});
   }};
  let source=fs.readFileSync(new URL('./survey-app.js',import.meta.url),'utf8');
  source=source.replace('(admin?dashboard():learner()).catch(error=>{','globalThis.smsUi={installSurveySms};return;(admin?dashboard():learner()).catch(error=>{');
@@ -280,9 +283,14 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
  assert.deepEqual(sent.body.applicationIds,['one']);
  assert.equal(sent.body.image,jpeg);
  assert.equal(node('sendSurveySms').disabled,true);
- select.value='another';reset();
+ assert.equal(node('manualSurveyName').disabled,false,'발송 후 바로 추가 작성할 수 있다');
+ assert.equal(node('saveManualSurveyRecipient').disabled,false);
+ assert.equal(node('surveySmsBody').disabled,false);
+ assert.equal(node('surveySmsFilter').disabled,false);
  assert(node('surveySmsSelection').textContent.includes('선택 0명'));
- await new Promise(resolve=>setTimeout(resolve,0));
+ assert(node('surveySmsStatus').textContent.includes('접수 성공 1건'));
+ assert.equal(node('surveySmsRows').children[0].checked,false);
+ assert.equal(node('surveySmsRows').children[0].disabled,false);
  ['Name','Company','Department','Phone'].forEach((key,i)=>node('manualSurvey'+key).value=['추가 교육생','회사','부서','01055556666'][i]);
  contactFailure=true;
  await node('manualSurveyRecipientForm').onsubmit({preventDefault(){}});
@@ -298,6 +306,26 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
  assert.equal(node('manualSurveyName').value,'');
  assert(node('manualSurveyRecipientStatus').textContent.includes('저장했습니다'));
  assert.equal(node('sendSurveySms').disabled,true);
+ node('surveySmsSelectAll').checked=true;node('surveySmsSelectAll').onchange();
+ smsUncertain=true;
+ await node('sendSurveySms').onclick();
+ assert.equal(node('manualSurveyName').disabled,true,'접수 불명확 시 같은 요청을 보존한다');
+ assert.equal(node('sendSurveySms').disabled,false);
+ const retryRequest=sentRequests.at(-1);
+ smsUncertain=false;
+ await node('sendSurveySms').onclick();
+ assert.equal(sentRequests.at(-1).options.headers['Idempotency-Key'],retryRequest.options.headers['Idempotency-Key']);
+ assert.deepEqual(sentRequests.at(-1).body.applicationIds,['manual-ui-test']);
+ assert.notEqual(sentRequests.at(-1).options.headers['Idempotency-Key'],sentRequests[0].options.headers['Idempotency-Key']);
+ assert.equal(node('manualSurveyName').disabled,false);
+ assert.equal(node('sendSurveySms').disabled,true);
+ assert(node('surveySmsSelection').textContent.includes('선택 0명'));
+ const sendCount=sentRequests.length;
+ await node('sendSurveySms').onclick();
+ assert.equal(sentRequests.length,sendCount,'완료 후 재클릭해도 이전 대상을 자동 재발송하지 않는다');
+ select.value='another';reset();
+ assert(node('surveySmsSelection').textContent.includes('선택 0명'));
+ await new Promise(resolve=>setTimeout(resolve,0));
 });
 
 test('수정한 문자 본문은 자동 문구 추가 없이 그대로 발송되고 빈 내용·길이 초과는 차단한다',async t=>{

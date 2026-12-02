@@ -255,7 +255,17 @@
         status.textContent=error.message+(uncertain?'\n접수 여부가 불명확합니다. SOLAPI 내역을 먼저 확인하세요. 아래 버튼은 같은 요청 식별자로만 재시도합니다.':'');
         send.textContent='동일 요청 확인·재시도';
       }finally{
-        clearTimeout(timeout);sending=false;select.disabled=false;document.getElementById('newSurveySms').disabled=false;preview();
+        clearTimeout(timeout);sending=false;document.getElementById('newSurveySms').disabled=false;
+        if(campaign?.complete){
+          // A confirmed submission is finished. Clear its selection before
+          // unlocking the editor so another recipient can be added immediately.
+          campaign=null;selected.clear();lock(false);renderRows();
+          send.textContent='선택 교육생에게 발송';
+          status.textContent+='\n새 명단을 추가하거나 다음 발송 대상을 선택할 수 있습니다.';
+        }else{
+          // Keep unresolved requests frozen for retries with the same key.
+          select.disabled=false;preview();
+        }
       }
     };
     return ()=>{
