@@ -137,22 +137,25 @@
   function installSurveySms(select, qrImage) {
     const section=document.getElementById('surveySms');
     const rows=document.getElementById('surveySmsRows'),status=document.getElementById('surveySmsStatus');
-    const send=document.getElementById('sendSurveySms'),note=document.getElementById('surveySmsNote');
+    const send=document.getElementById('sendSurveySms'),body=document.getElementById('surveySmsBody');
+    const panel=document.getElementById('surveySmsPanel'),launch=document.getElementById('openSurveySms');
     const search=document.getElementById('surveySmsSearch'),filter=document.getElementById('surveySmsFilter');
     const selectAll=document.getElementById('surveySmsSelectAll'),attach=document.getElementById('surveySmsImage');
     const selected=new Set();
-    let metadata=null,sequence=0,campaign=null,sending=false;
+    let metadata=null,sequence=0,campaign=null,sending=false,messageCourse=null;
     const visible=()=>metadata?.recipients.filter(a=>(!filter.value||a.status===filter.value)&&
       [a.name,a.employeeId,a.company,a.department,a.phone].join(' ').toLowerCase().includes(search.value.trim().toLowerCase()))||[];
     const chosen=()=>metadata?.recipients.filter(a=>selected.has(a.id)&&a.eligible)||[];
     const preview=()=>{
       const people=chosen(),numbers=new Set(people.map(a=>a.phone));
       document.getElementById('surveySmsSelection').textContent='선택 '+people.length+'명 · 중복 번호 제외 '+numbers.size+'건';
-      document.getElementById('surveySmsPreview').textContent=(metadata?.message||'과정을 선택한 뒤 발송 대상을 불러오세요.')+(note.value.trim()?'\n\n'+note.value.trim():'');
+      document.getElementById('surveySmsPreview').textContent=body.value;
+      const bytes=new TextEncoder().encode(body.value).length;
+      document.getElementById('surveySmsLength').textContent=bytes+' / 2,000바이트';
       const eligible=visible().filter(a=>a.eligible);
       selectAll.checked=eligible.length>0&&eligible.every(a=>selected.has(a.id));
       selectAll.indeterminate=eligible.some(a=>selected.has(a.id))&&!selectAll.checked;
-      send.disabled=sending||!metadata?.open||!people.length||campaign?.complete===true;
+      send.disabled=sending||!metadata?.open||!people.length||!body.value.trim()||bytes>2000||campaign?.complete===true;
     };
     const renderRows=()=>{
       const items=visible();
@@ -163,7 +166,7 @@
       preview();
     };
     const lock=value=>{
-      for(const control of [select,search,filter,selectAll,note,attach,document.getElementById('refreshSmsRecipients')])control.disabled=value;
+      for(const control of [select,search,filter,selectAll,body,attach,document.getElementById('resetSurveySmsBody'),document.getElementById('refreshSmsRecipients')])control.disabled=value;
       rows.querySelectorAll('input').forEach(box=>box.disabled=value||!metadata?.recipients.find(a=>a.id===box.dataset.surveyRecipient)?.eligible);
     };
     const load=async()=>{
@@ -173,7 +176,9 @@
       try{
         const result=await api('admin/recipients?course='+encodeURIComponent(id));
         if(request!==sequence||id!==select.value)return;
-        metadata=result;renderRows();status.textContent=result.open?'발송할 교육생을 선택해 주세요.':'현재 설문 접수가 종료되어 있습니다. 설문 접수를 연 뒤 명단을 새로고침하세요.';
+        metadata=result;
+        if(messageCourse!==id){body.value=result.message;messageCourse=id;}
+        renderRows();status.textContent=result.open?'발송할 교육생을 선택해 주세요.':'현재 설문 접수가 종료되어 있습니다. 설문 접수를 연 뒤 명단을 새로고침하세요.';
       }catch(error){if(request===sequence)status.textContent=error.message;}
     };
     const reset=()=>{
@@ -183,19 +188,31 @@
     };
     selectAll.onchange=()=>{for(const a of visible().filter(a=>a.eligible))selectAll.checked?selected.add(a.id):selected.delete(a.id);renderRows();};
     search.oninput=filter.onchange=()=>{selected.clear();renderRows();};
-    note.oninput=preview;attach.onchange=preview;
+    body.oninput=preview;attach.onchange=preview;
+    document.getElementById('resetSurveySmsBody').onclick=()=>{
+      if(metadata){body.value=metadata.message;preview();}
+    };
     document.getElementById('refreshSmsRecipients').onclick=load;
     document.getElementById('newSurveySms').onclick=reset;
-    section.ontoggle=()=>{if(section.open&&!metadata)load();};
+    section.ontoggle=()=>{
+      panel.hidden=!section.open;launch.setAttribute('aria-expanded',String(section.open));
+      if(section.open&&!metadata)load();
+    };
+    launch.onclick=()=>{
+      section.open=!section.open;panel.hidden=!section.open;
+      launch.setAttribute('aria-expanded',String(section.open));
+      if(section.open)panel.scrollIntoView?.({behavior:'smooth',block:'nearest'});
+    };
     send.onclick=async()=>{
       if(sending)return;
       if(!campaign){
         const people=chosen();if(!people.length||!metadata?.open)return;
+        if(!body.value.trim()||new TextEncoder().encode(body.value).length>2000){status.textContent='문자 내용을 2,000바이트 이내로 입력하세요.';return;}
         let image=null;
         try{if(attach.checked)image=qrImage();}
         catch(error){status.textContent=error.message;return;}
         if(!confirm('선택 '+people.length+'명 중 중복 번호를 제외한 '+new Set(people.map(a=>a.phone)).size+'건에 '+(image?'QR 이미지와 설문 주소를 MMS로':'설문 주소를 문자로')+' 발송하시겠습니까? SOLAPI 발송 요금이 발생합니다.'))return;
-        campaign={id:crypto.randomUUID(),payload:{courseId:select.value,applicationIds:people.map(a=>a.id).sort(),note:note.value.trim(),image}};
+        campaign={id:crypto.randomUUID(),payload:{courseId:select.value,applicationIds:people.map(a=>a.id).sort(),text:body.value,image}};
       }
       sending=true;lock(true);send.disabled=true;send.textContent='문자 발송 접수 중…';
       document.getElementById('newSurveySms').disabled=true;
@@ -217,7 +234,7 @@
       }
     };
     return ()=>{
-      sequence++;metadata=null;selected.clear();campaign=null;lock(false);
+      sequence++;metadata=null;selected.clear();campaign=null;messageCourse=null;body.value='';lock(false);
       send.textContent='선택 교육생에게 발송';status.textContent='';renderRows();
       if(section.open)load();
     };
@@ -231,11 +248,11 @@
     app.innerHTML = '<section class="surface no-print"><p class="brand">태광러닝센터 · 관리자</p><h1>교육 만족도</h1><label for="surveyCourse">교육과정 선택</label><select id="surveyCourse">' +
       list.courses.map(c=>'<option value="'+esc(c.id)+'" '+(c.id===selected?'selected':'')+'>'+esc(c.title)+' · '+esc(c.date)+'</option>').join('') +
       '</select><div class="toolbar"><button id="refreshResults">새로고침</button><button id="toggleSurvey">접수 상태 확인 중</button><button id="reportPrint">브리핑 PDF·인쇄</button><button id="reportDownload">브리핑 다운로드</button><button id="dataDownload">응답 데이터 CSV</button></div><p class="status-line" id="resultsStatus" role="status"></p>' +
-      '<div class="share-grid"><canvas id="surveyQr" role="img" aria-label="모바일 설문 접속 QR"></canvas><div><strong>모바일 설문 접속</strong><a id="surveyLink" class="share-link" target="_blank" rel="noopener"></a><div class="toolbar"><button id="copySurveyLink">주소 복사</button><button id="downloadQr">QR 다운로드</button></div><p id="qrStatus" class="muted"></p></div></div></section>'+
-      '<section class="surface no-print"><details id="surveySms"><summary>설문 문자 발송 · 교육생 선택</summary><p class="muted">현재 과정의 교육생을 선택해 발송합니다. 취소·반려·취소신청 및 연락처 오류 건은 선택할 수 없습니다. 익명 설문이므로 개인별 응답 여부에 따른 선별은 제공하지 않습니다.</p>'+
+      '<div class="share-grid"><canvas id="surveyQr" role="img" aria-label="모바일 설문 접속 QR"></canvas><div><strong>모바일 설문 접속</strong><a id="surveyLink" class="share-link" target="_blank" rel="noopener"></a><div class="toolbar"><button id="copySurveyLink">주소 복사</button><button id="downloadQr">QR 다운로드</button></div><p id="qrStatus" class="muted"></p></div><button id="openSurveySms" class="survey-sms-launch" aria-expanded="false" aria-controls="surveySmsPanel">QR문자발송</button></div></section>'+
+      '<section id="surveySmsPanel" class="surface no-print sms-panel" hidden><details id="surveySms"><summary>QR문자발송</summary><p class="muted">현재 과정의 교육생을 선택해 발송합니다. 취소·반려·취소신청 및 연락처 오류 건은 선택할 수 없습니다. 익명 설문이므로 개인별 응답 여부에 따른 선별은 제공하지 않습니다.</p>'+
       '<div class="toolbar"><label for="surveySmsFilter">신청 상태</label><select id="surveySmsFilter" style="width:auto"><option value="승인">승인</option><option value="신청완료">신청완료</option><option value="">전체 상태</option></select><input id="surveySmsSearch" type="search" placeholder="성명·사번·회사·연락처 검색" aria-label="문자 대상 검색"><button id="refreshSmsRecipients">명단 새로고침</button><span id="surveySmsSelection"></span></div>'+
       '<div class="table-scroll recipient-table"><table><thead><tr><th><input type="checkbox" id="surveySmsSelectAll" aria-label="현재 목록 발송 가능 교육생 전체 선택"></th><th>성명 / 사번</th><th>회사 / 부서</th><th>휴대폰</th><th>상태</th></tr></thead><tbody id="surveySmsRows"><tr><td colspan="5">명단을 불러오고 있습니다.</td></tr></tbody></table></div>'+
-      '<label class="text-question" for="surveySmsNote">추가 안내 · 선택</label><textarea id="surveySmsNote" maxlength="300" placeholder="설문 마감 시각 등 추가 안내를 입력하세요."></textarea>'+
+      '<label class="text-question" for="surveySmsBody">문자 내용 수정</label><textarea id="surveySmsBody" rows="9" maxlength="1800" placeholder="발송할 문자 내용을 입력하세요."></textarea><div class="toolbar"><button id="resetSurveySmsBody">기본 문구로 복원</button><span id="surveySmsLength" class="muted"></span></div><p class="muted">문자 본문 전체를 수정할 수 있습니다. 교육생이 바로 응답할 수 있도록 설문 접속 주소를 포함해 주세요.</p>'+
       '<p><label><input id="surveySmsImage" type="checkbox" checked> QR 이미지와 설문 주소 함께 보내기 · MMS</label></p><p class="muted">체크를 해제하면 설문 주소를 문자로 보냅니다. 발송 시 SOLAPI 요금이 발생합니다.</p><h3>문자 내용 미리보기</h3><pre id="surveySmsPreview" class="sms-preview"></pre>'+
       '<div class="toolbar"><button class="primary" id="sendSurveySms" disabled>선택 교육생에게 발송</button><button id="newSurveySms">새 발송 작성</button></div><p id="surveySmsStatus" class="sms-preview" role="status" aria-live="polite"></p></details></section><div id="surveyResults"></div>';
     const select = document.getElementById('surveyCourse'), status = document.getElementById('resultsStatus');

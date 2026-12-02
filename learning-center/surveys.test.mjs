@@ -245,7 +245,7 @@ test('설문 주소 문자 발송과 부분 실패 및 이미지 업로드 실�
 test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과정 변경 시 선택을 초기화한다',async()=>{
  const nodes=new Map();
  const node=id=>{
-  if(!nodes.has(id))nodes.set(id,{value:'',checked:false,disabled:false,textContent:'',dataset:{},children:[],
+  if(!nodes.has(id))nodes.set(id,{value:'',checked:false,disabled:false,textContent:'',dataset:{},children:[],setAttribute(name,value){this[name]=value;},
    set innerHTML(value){this.html=value;this.children=Array.from(value.matchAll(/data-survey-recipient="([^"]+)"([^>]*)>/g),m=>({dataset:{surveyRecipient:m[1]},checked:m[2].includes('checked'),disabled:m[2].includes('disabled')}));},
    get innerHTML(){return this.html||'';},querySelectorAll(){return this.children;}});
   return nodes.get(id);
@@ -256,7 +256,7 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
   {id:'one',name:'모의1',employeeId:'T1',company:'회사',department:'부서',phone:'01012345678',status:'승인',eligible:true},
   {id:'two',name:'모의2',employeeId:'T2',company:'회사',department:'부서',phone:'01087654321',status:'신청완료',eligible:true}
  ]};
- const context={document:{getElementById:node},location:{search:'?admin=1'},URLSearchParams,AbortController,setTimeout,clearTimeout,confirm:()=>true,
+ const context={document:{getElementById:node},location:{search:'?admin=1'},URLSearchParams,AbortController,TextEncoder,setTimeout,clearTimeout,confirm:()=>true,
   crypto:{randomUUID:()=> 'survey-browser-test-001'},fetch:async(url,options)=>{
    if(url.includes('admin/recipients')){resolveRead();return Response.json(metadata);}
    sent={url,options,body:JSON.parse(options.body)};return Response.json({accepted:1,failed:0,groupId:'mock-ui'});
@@ -267,10 +267,14 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
  node('surveySmsFilter').value='승인';node('surveySmsImage').checked=true;
  const select={value:'weekend-b',disabled:false};
  const reset=context.smsUi.installSurveySms(select,()=>jpeg);
- node('surveySms').open=true;node('surveySms').ontoggle();await loaded;
+ node('openSurveySms').onclick();node('surveySms').ontoggle();assert.equal(node('surveySmsPanel').hidden,false);assert.equal(node('openSurveySms')['aria-expanded'],'true');await loaded;
  await new Promise(resolve=>setTimeout(resolve,0));
  node('surveySmsSelectAll').checked=true;node('surveySmsSelectAll').onchange();
+ node('surveySmsBody').value='직접 수정한 안내문\nhttps://portal.test/survey?course=weekend-b';
+ node('surveySmsBody').oninput();
+ assert.equal(node('surveySmsPreview').textContent,node('surveySmsBody').value);
  await node('sendSurveySms').onclick();
+ assert.equal(sent.body.text,node('surveySmsBody').value);
  assert.equal(sent.url,'/api/sms/survey');
  assert.deepEqual(sent.body.applicationIds,['one']);
  assert.equal(sent.body.image,jpeg);
@@ -278,4 +282,14 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
  select.value='another';reset();
  assert(node('surveySmsSelection').textContent.includes('선택 0명'));
  await new Promise(resolve=>setTimeout(resolve,0));
+});
+
+test('수정한 문자 본문은 자동 문구 추가 없이 그대로 발송되고 빈 내용·길이 초과는 차단한다',async t=>{
+ const h=await harness(t,smsState()),cookie=await h.login();
+ const text='[교육 설문] 직접 작성한 안내입니다.\nhttps://portal.test/survey?course=weekend-b';
+ const result=await h.request('/api/sms/survey',{...smsInput(),text},cookie,{'Idempotency-Key':'survey-edit-body-0001'});
+ assert.equal(result.status,200);
+ assert.equal(h.smsCalls[0].messages[0].text,text);
+ assert.throws(()=>prepareSurveySms(smsState(),{...smsInput(),text:'   '},'https://portal.test'));
+ assert.throws(()=>prepareSurveySms(smsState(),{...smsInput(),text:'가'.repeat(700)},'https://portal.test'));
 });

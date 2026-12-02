@@ -54,7 +54,8 @@ export function prepareSurveySms(state, input, origin) {
   if (!input || typeof input.courseId !== 'string' || !Array.isArray(input.applicationIds) ||
       input.applicationIds.length < 1 || input.applicationIds.length > 1000 ||
       input.applicationIds.some(id => typeof id !== 'string') ||
-      typeof (input.note ?? '') !== 'string' || (input.note || '').length > 300) throw fail('과정과 문자 발송 대상을 확인하세요.');
+      typeof (input.note ?? '') !== 'string' || (input.note || '').length > 300 ||
+      (input.text !== undefined && (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 1800))) throw fail('과정과 문자 발송 내용·대상을 확인하세요.');
   const course = state.courses.find(c => c.id === input.courseId);
   if (!course) throw fail('교육과정을 찾을 수 없습니다.',404);
   if (!isOpen(state,course)) throw fail('설문 접수를 연 뒤 안내 문자를 발송하세요.',409);
@@ -64,8 +65,8 @@ export function prepareSurveySms(state, input, origin) {
     if (!a || !a.eligible) throw fail('발송 대상의 과정·신청상태·연락처가 변경되었습니다. 명단을 새로고침하세요.',409);
     return a;
   });
-  const text=surveyInvitationText(course,origin,(input.note || '').trim());
-  if (Buffer.byteLength(text,'utf8') > 2000) throw fail('문자 내용이 너무 깁니다. 추가 안내를 줄여 주세요.');
+  const text=input.text === undefined ? surveyInvitationText(course,origin,(input.note || '').trim()) : input.text;
+  if (Buffer.byteLength(text,'utf8') > 2000) throw fail('문자 내용이 너무 깁니다. 내용을 줄여 주세요.');
   let image=null;
   if (input.image !== undefined && input.image !== null) {
     if (typeof input.image !== 'string' || !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(input.image)) throw fail('QR 이미지를 다시 생성해 주세요.');
