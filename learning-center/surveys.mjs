@@ -59,6 +59,7 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
   const read = async () => {
     if (cached && Date.now() - cachedAt < 8000) return cached;
     if (!pendingRead) pendingRead = storage.store.call('admin').then(state => {
+      storage.remember(state);
       cached = state; cachedAt = Date.now(); return state;
     }).finally(() => { pendingRead = null; });
     return pendingRead;
@@ -107,13 +108,13 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
     } catch (error) { batch.forEach(item => item.reject(error)); }
     finally {
       saving = false;
-      if (submissions.length) scheduleFlush();
+      if (submissions.length) flushSubmissions();
     }
   }
   function scheduleFlush() {
     if (!flushTimer) flushTimer = setTimeout(() => {
       flushTimer = null; flushSubmissions();
-    }, 200);
+    }, 25);
   }
   const enqueue = entry => new Promise((resolve, reject) => {
     if (submissions.length >= 200) { reject(fail('응답이 몰리고 있습니다. 잠시 후 다시 제출해 주세요.', 503)); return; }
@@ -197,7 +198,9 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
       const entry = {id: crypto.createHash('sha256').update(courseId + ':' + body.responseId).digest('hex'),
         courseId, version: SURVEY_VERSION, ratings: body.ratings,
         application: text('application'), improvement: text('improvement'), submittedAt: new Date().toISOString()};
+      const started = performance.now();
       const result = await enqueue(entry);
+      res.setHeader('Server-Timing', 'survey;dur=' + (performance.now() - started).toFixed(1));
       reply(res, 200, {ok: true, duplicate: result.duplicate}); return true;
     } catch (error) {
       reply(res, error.status || 503, {error: error.message || '설문 처리 중 오류가 발생했습니다.'});

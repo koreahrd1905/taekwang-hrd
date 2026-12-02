@@ -13,14 +13,14 @@ const seed = () => ({revision:1, courses:[
 ], apps:[{id:'a1',courseId:'weekend-b',status:'승인'}], instructors:[{id:'teacher',name:'검증 강사',company:'검증 연구소'}]});
 
 async function harness(t, initial = seed()) {
-  let state = initial, failAfterSave = false, conflict = false, saves = 0;
+  let state = initial, failAfterSave = false, conflict = false, saves = 0, reads = 0;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hrd-survey-'));
   const env = {GOOGLE_SHEETS_WEB_APP_URL:'https://script.google.com/macros/s/test/exec',
     GOOGLE_SHEETS_SHARED_SECRET:'test-only-survey-signing-secret-1234567890'};
   const fetcher = async (_url, options) => {
     const envelope=JSON.parse(options.body);
     const {action,payload}=JSON.parse(Buffer.from(envelope.body,'base64').toString());
-    if(action==='admin')return Response.json({ok:true,data:structuredClone(state)});
+    if(action==='admin'){reads++;return Response.json({ok:true,data:structuredClone(state)});}
     if(action==='public')return Response.json({ok:true,data:{courses:state.courses,instructors:[],counts:{}}});
     assert.equal(action,'save');
     saves++;
@@ -46,7 +46,7 @@ async function harness(t, initial = seed()) {
     if(response.status===409)response=await request('/api/admin/login',{password:'survey-test-password'});
     return response.headers.get('set-cookie').split(';')[0];
   };
-  return {request,login,state:()=>state,saves:()=>saves,disconnect(){failAfterSave=true;},conflict(){conflict=true;},
+  return {request,login,state:()=>state,saves:()=>saves,reads:()=>reads,disconnect(){failAfterSave=true;},conflict(){conflict=true;},
     async restart(){await new Promise(resolve=>server.close(resolve));base=await start();}};
 }
 const response=(id='a'.repeat(32))=>({courseId:'weekend-b',responseId:id,version:1,
@@ -142,4 +142,24 @@ test('강사 레퍼런스는 회차별 평가와 연결되고 당시 강사·과
   assert.equal(data.course.instructor,'검증 강사');
   assert.equal(data.count,1);
   assert.equal(data.open,false);
+});
+
+test('설문을 연 뒤 저장할 때 재조회 없이 저장하고 버전 충돌일 때만 최신 자료를 조회한다',async t=>{
+  const h=await harness(t);
+  await h.request('/api/surveys/form?course=weekend-b');
+  const reads=h.reads(),saves=h.saves();
+  const first=await h.request('/api/surveys/submit',response());
+  assert.equal(first.status,200);
+  assert.match(first.headers.get('server-timing'),/^survey;dur=\d/);
+  assert.equal(h.reads(),reads,'reuse the state fetched when opening the survey');
+  assert.equal(h.saves(),saves+1);
+  await h.request('/api/surveys/submit',response());
+  assert.equal(h.reads(),reads);
+  assert.equal(h.saves(),saves+1,'confirmed duplicate does not need another save');
+  h.conflict();
+  const second=await h.request('/api/surveys/submit',response('f'.repeat(32)));
+  assert.equal(second.status,200);
+  assert.equal(h.reads(),reads+1,'reload on an optimistic revision conflict');
+  assert.equal(h.state()._surveys.responses.length,2);
+  assert(h.state().apps.some(a=>a.id==='concurrent'));
 });

@@ -69,8 +69,14 @@
       if (submitting || !form.reportValidity()) return;
       submitting = true;
       const button = document.getElementById('submitResponse');
-      button.disabled = true; button.textContent = '응답 저장 중…';
+      button.disabled = true; button.setAttribute('aria-busy','true');
+      button.innerHTML = '<span class="save-spinner" aria-hidden="true"></span> 응답 저장 중…';
+      status.className = '';
       status.textContent = '저장이 완료될 때까지 잠시 기다려 주세요.';
+      const started = Date.now();
+      const progress = setInterval(() => {
+        status.textContent = '응답 저장 중 · ' + Math.floor((Date.now()-started)/1000) + '초';
+      }, 1000);
       const values = snapshot();
       try {
         await post('submit', {courseId, responseId, version:data.version,
@@ -79,7 +85,7 @@
       } catch (error) {
         status.className = 'error'; status.textContent = error.message;
         button.disabled = false; button.textContent = '응답 제출'; submitting = false;
-      }
+      } finally { clearInterval(progress); button.removeAttribute('aria-busy'); }
     };
   }
   function metrics(data) {
