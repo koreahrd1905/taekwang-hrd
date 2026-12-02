@@ -121,3 +121,25 @@ test('40명의 동시 제출을 묶어서 저장하고 모든 응답을 보존�
   assert.equal(h.state()._surveys.responses.length,40);
   assert(h.saves()-before<=2,'simultaneous responses should be batched');
 });
+
+test('강사 레퍼런스는 회차별 평가와 연결되고 당시 강사·과정정보를 보존한다',async t=>{
+  const h=await harness(t);
+  assert.equal((await h.request('/api/surveys/admin/references')).status,401);
+  assert.equal((await h.request('/api/surveys/submit',response())).status,200);
+  h.state().courses[0].instructorId='replacement';
+  h.state().courses[0].title='수정된 과정명';
+  await h.restart();
+  let cookie=await h.login();
+  let data=await (await h.request('/api/surveys/admin/references',null,cookie)).json();
+  const row=data.references.find(r=>r.courseId==='weekend-b');
+  assert.equal(row.instructorId,'teacher');
+  assert.equal(row.title,'[주말 B과정] Gemini Notebook');
+  assert.equal(row.overall,5);assert.equal(row.teacherScore,3);assert.equal(row.count,1);
+  h.state().courses=h.state().courses.filter(c=>c.id!=='weekend-b');
+  h.state().apps=[];
+  await h.restart();cookie=await h.login();
+  data=await (await h.request('/api/surveys/admin/results?course=weekend-b',null,cookie)).json();
+  assert.equal(data.course.instructor,'검증 강사');
+  assert.equal(data.count,1);
+  assert.equal(data.open,false);
+});

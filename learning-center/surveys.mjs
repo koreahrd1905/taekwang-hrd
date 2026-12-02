@@ -22,9 +22,18 @@ const configFor = (state, id) => state._surveys?.configs?.find(c => c.courseId =
 const isOpen = (state, course) => configFor(state, course.id)?.open ?? defaultCourse(course);
 const courseView = (c, state) => ({id: c.id, title: c.title, date: c.date, capacity: c.capacity,
   instructor: state.instructors.find(i => i.id === c.instructorId)?.name || '미등록'});
+const surveyCourses = state => {
+  const records = new Map((state._surveys?.sessions || []).map(c => [c.id, c]));
+  for (const c of state.courses) if (!records.has(c.id)) records.set(c.id, c);
+  return Array.from(records.values());
+};
+const savedCourseView = (c, state) => {
+  const saved = state._surveys?.sessions?.find(s => s.id === c.id);
+  return saved ? {id:saved.id,title:saved.title,date:saved.date,capacity:saved.capacity,instructor:saved.instructor} : courseView(c,state);
+};
 
 export function surveySummary(state, courseId) {
-  const course = state.courses.find(c => c.id === courseId);
+  const course = surveyCourses(state).find(c => c.id === courseId);
   if (!course) throw fail('교육과정을 찾을 수 없습니다.', 404);
   const responses = (state._surveys?.responses || []).filter(r => r.courseId === courseId);
   const questions = SURVEY_QUESTIONS.map((text, index) => {
@@ -36,7 +45,7 @@ export function surveySummary(state, courseId) {
   });
   const approved = state.apps.filter(a => a.courseId === courseId && a.status === '승인' &&
     a.cancellationRequest?.state !== 'completed').length;
-  return {course: courseView(course, state), open: isOpen(state, course), count: responses.length, approved,
+  return {course: savedCourseView(course, state), open: state.courses.some(c=>c.id===courseId) && isOpen(state, course), count: responses.length, approved,
     questions, textQuestions: SURVEY_TEXT_QUESTIONS,
     overall: questions[0].average, applicability: questions[7].average,
     comments: responses.map(r => ({submittedAt: r.submittedAt, application: r.application, improvement: r.improvement})),
@@ -83,6 +92,10 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
             }
             if (!isOpen(state, course)) throw fail('현재 설문 접수가 종료되어 있습니다.', 409);
             if (state._surveys.responses.length >= 3000) throw fail('저장 한도에 도달했습니다. 교육 담당자에게 문의해 주세요.', 409);
+            state._surveys.sessions ||= [];
+            if (!state._surveys.sessions.some(c => c.id === course.id)) {
+              state._surveys.sessions.push({...courseView(course,state),instructorId:course.instructorId || ''});
+            }
             state._surveys.responses.push(entry);
             outcomes.push({duplicate: false}); accepted.push(entry.id); changed = true;
           } catch (error) { outcomes.push({error}); }
@@ -120,13 +133,26 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
       if (req.method === 'GET') {
         const state = await read();
         if (url.pathname === '/api/surveys/admin/courses') {
-          reply(res, 200, {courses: state.courses.map(c => ({...courseView(c, state), open: isOpen(state, c)}))});
+          reply(res, 200, {courses: surveyCourses(state).map(c => ({...savedCourseView(c, state), open: isOpen(state, c)}))});
+          return true;
+        }
+        if (url.pathname === '/api/surveys/admin/references') {
+          const today = new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Seoul'});
+          reply(res,200,{references:surveyCourses(state).map(c=>{
+            const summary=surveySummary(state,c.id);
+            return {courseId:c.id,instructorId:c.instructorId||'',title:summary.course.title,date:summary.course.date,
+              count:summary.count,overall:summary.overall,teacherScore:summary.questions[2].average,
+              phase:(c.endDate||c.date)<today?'완료':c.date===today?'교육 당일':'예정'};
+          })});
+          return true;
+        }
+        if (url.pathname === '/api/surveys/admin/results') {
+          reply(res,200,surveySummary(state,id));
           return true;
         }
         const course = state.courses.find(c => c.id === id);
         if (!course) throw fail('교육과정을 찾을 수 없습니다.', 404);
-        if (url.pathname === '/api/surveys/admin/results') reply(res, 200, surveySummary(state, id));
-        else if (url.pathname === '/api/surveys/form') reply(res, 200, {
+        if (url.pathname === '/api/surveys/form') reply(res, 200, {
           course: courseView(course, state), open: isOpen(state, course), version: SURVEY_VERSION,
           questions: SURVEY_QUESTIONS, textQuestions: SURVEY_TEXT_QUESTIONS
         });
