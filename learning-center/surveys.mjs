@@ -35,13 +35,17 @@ const savedCourseView = (c, state) => {
 export function surveyRecipients(state, courseId) {
   const course = state.courses.find(c => c.id === courseId);
   if (!course) throw fail('교육과정을 찾을 수 없습니다.', 404);
-  return state.apps.filter(a => a.courseId === courseId).map(a => {
+  const applicants = state.apps.filter(a => a.courseId === courseId).map(a => {
     const phone = String(a.phone || '').replace(/[\s()-]/g,'');
     const status = a.cancellationRequest?.state === 'pending' ? '취소신청' : a.status;
     const eligible = ['승인','신청완료'].includes(status) && /^010\d{8}$/.test(phone);
     return {id:a.id,name:a.name,employeeId:a.employeeId,company:a.company || '',department:a.department || '',
       phone,status,eligible,reason:eligible ? '' : !['승인','신청완료'].includes(status) ? '현재 신청상태로는 발송할 수 없습니다.' : '휴대폰 번호를 확인하세요.'};
   });
+  const contacts = (state._surveys?.contacts || []).filter(a => a.courseId === courseId).map(a => ({
+    ...a,employeeId:'별도 발송 명단',status:'직접추가',eligible:/^010\d{8}$/.test(a.phone),reason:''
+  }));
+  return [...applicants,...contacts];
 }
 
 export function surveyInvitationText(course, origin, note = '') {
@@ -226,6 +230,31 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
       if (!body || typeof body !== 'object') throw fail('응답 형식을 확인해 주세요.');
       const courseId = body.courseId;
       if (typeof courseId !== 'string' || courseId.length > 100) throw fail('교육과정을 확인해 주세요.');
+      if (url.pathname === '/api/surveys/admin/contacts') {
+        const fields = {};
+        for (const key of ['name','company','department','phone']) {
+          if (typeof body[key] !== 'string' || body[key].length > (key === 'phone' ? 30 : 100)) throw fail('이름·회사·부서·휴대폰 번호를 확인하세요.');
+          fields[key] = body[key].trim();
+        }
+        fields.phone = fields.phone.replace(/[\s()-]/g,'');
+        if (!fields.name || !fields.company || !fields.department || !/^010\d{8}$/.test(fields.phone)) throw fail('이름·회사·부서를 입력하고 010으로 시작하는 휴대폰 번호 11자리를 확인하세요.');
+        if (typeof body.requestId !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(body.requestId)) throw fail('저장 요청을 다시 작성하세요.');
+        const contact = {id:'manual-'+body.requestId,courseId,...fields,createdAt:new Date().toISOString()};
+        let savedContact,duplicate;
+        await storage.mutate(state => {
+          if (!state.courses.some(c => c.id === courseId)) throw fail('교육과정을 찾을 수 없습니다.',404);
+          state._surveys ||= {configs:[],responses:[]};
+          state._surveys.contacts ||= [];
+          const existing = state._surveys.contacts.find(a => a.id === contact.id || (a.courseId === courseId && a.phone === fields.phone));
+          if (existing) {
+            if (existing.courseId !== courseId || Object.keys(fields).some(key => existing[key] !== fields[key])) throw fail('이미 저장된 번호 또는 요청입니다. 명단을 확인해 주세요.',409);
+            savedContact=existing;duplicate=true;return false;
+          }
+          if (state._surveys.contacts.length >= 3000) throw fail('별도 명단 저장 한도에 도달했습니다.',409);
+          state._surveys.contacts.push(contact);savedContact=contact;duplicate=false;
+        }, latest => latest._surveys?.contacts?.some(a => a.id === contact.id && a.courseId === courseId && Object.keys(fields).every(key => a[key] === fields[key])));
+        invalidate();reply(res,200,{ok:true,duplicate,contact:savedContact});return true;
+      }
       if (url.pathname === '/api/surveys/admin/config') {
         if (typeof body.open !== 'boolean') throw fail('접수 상태를 확인해 주세요.');
         await storage.mutate(async state => {

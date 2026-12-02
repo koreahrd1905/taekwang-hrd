@@ -36,3 +36,5 @@ summary{cursor:pointer;font-size:19px;font-weight:700;padding:6px 0}input[type=c
 }
 .survey-sms-launch:hover{filter:brightness(1.08)}
 .survey-sms-launch[aria-expanded=true]{box-shadow:inset 0 2px 4px #14200b80}
+
+.manual-recipient-form{background:#f4f7fc;border:1px solid #dbe3ef;border-radius:12px;padding:16px;margin:16px 0}.manual-recipient-form h3{margin:0 0 8px}.manual-recipient-fields{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) auto;gap:12px;align-items:end}.manual-recipient-fields label{display:grid;gap:6px;font-size:14px;font-weight:700}.manual-recipient-fields input{width:100%;min-width:0;min-height:44px;padding:10px;border:1px solid #bdcadb;border-radius:8px;background:#fff;color:inherit;font-size:16px}.manual-recipient-form .status-line{margin-bottom:0}@media(max-width:900px){.manual-recipient-fields{grid-template-columns:repeat(2,minmax(0,1fr))}.manual-recipient-fields button{grid-column:1/-1}}@media(max-width:480px){.manual-recipient-fields{grid-template-columns:1fr}}

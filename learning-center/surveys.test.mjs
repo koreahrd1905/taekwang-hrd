@@ -258,6 +258,7 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
  ]};
  const context={document:{getElementById:node},location:{search:'?admin=1'},URLSearchParams,AbortController,TextEncoder,setTimeout,clearTimeout,confirm:()=>true,
   crypto:{randomUUID:()=> 'survey-browser-test-001'},fetch:async(url,options)=>{
+   if(url.includes('admin/contacts')){const data=JSON.parse(options.body);const contact={...data,id:'manual-ui-test',status:'직접추가',eligible:true};metadata.recipients.push(contact);return Response.json({ok:true,contact});}
    if(url.includes('admin/recipients')){resolveRead();return Response.json(metadata);}
    sent={url,options,body:JSON.parse(options.body)};return Response.json({accepted:1,failed:0,groupId:'mock-ui'});
   }};
@@ -282,6 +283,13 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
  select.value='another';reset();
  assert(node('surveySmsSelection').textContent.includes('선택 0명'));
  await new Promise(resolve=>setTimeout(resolve,0));
+ ['Name','Company','Department','Phone'].forEach((key,i)=>node('manualSurvey'+key).value=['추가 교육생','회사','부서','01055556666'][i]);
+ await node('manualSurveyRecipientForm').onsubmit({preventDefault(){}});
+ assert.equal(node('surveySmsFilter').value,'직접추가');
+ assert(node('surveySmsRows').innerHTML.includes('추가 교육생'));
+ assert.equal(node('manualSurveyName').value,'');
+ assert(node('manualSurveyRecipientStatus').textContent.includes('저장했습니다'));
+ assert.equal(node('sendSurveySms').disabled,true);
 });
 
 test('수정한 문자 본문은 자동 문구 추가 없이 그대로 발송되고 빈 내용·길이 초과는 차단한다',async t=>{
@@ -292,4 +300,37 @@ test('수정한 문자 본문은 자동 문구 추가 없이 그대로 발송되
  assert.equal(h.smsCalls[0].messages[0].text,text);
  assert.throws(()=>prepareSurveySms(smsState(),{...smsInput(),text:'   '},'https://portal.test'));
  assert.throws(()=>prepareSurveySms(smsState(),{...smsInput(),text:'가'.repeat(700)},'https://portal.test'));
+});
+
+test('별도 발송 명단은 인증·번호 검증 후 과정별 저장되고 재시도·재시작에도 중복 없이 유지된다',async t=>{
+ const h=await harness(t,smsState()),cookie=await h.login();
+ const contact={courseId:'weekend-b',requestId:'manual-test-contact-0001',name:'추가 교육생',company:'모의 회사',department:'교육팀',phone:'010-5555-6666'};
+ assert.equal((await h.request('/api/surveys/admin/contacts',contact)).status,401);
+ assert.equal((await h.request('/api/surveys/admin/contacts',{...contact,phone:'bad'},cookie)).status,400);
+ const apps=structuredClone(h.state().apps);
+ h.conflict();h.disconnect();
+ const first=await h.request('/api/surveys/admin/contacts',contact,cookie);
+ assert.equal(first.status,200);const saved=await first.json();
+ assert.equal(saved.contact.phone,'01055556666');
+ assert.equal(h.state()._surveys.contacts.length,1);
+ assert.deepEqual(h.state().apps.filter(a=>a.id!=='concurrent'),apps);
+ for(const requestId of [contact.requestId,'manual-test-contact-0002']){
+  const repeat=await h.request('/api/surveys/admin/contacts',{...contact,requestId},cookie);
+  assert.equal(repeat.status,200);assert.equal((await repeat.json()).duplicate,true);
+ }
+ assert.equal((await h.request('/api/surveys/admin/contacts',{...contact,name:'다른 사람'},cookie)).status,409);
+ assert.equal(h.state()._surveys.contacts.length,1);
+ await h.restart();const nextCookie=await h.login();
+ const roster=await (await h.request('/api/surveys/admin/recipients?course=weekend-b',null,nextCookie)).json();
+ const person=roster.recipients.find(a=>a.id===saved.contact.id);
+ assert.equal(person.status,'직접추가');assert.equal(person.eligible,true);
+ const other=await (await h.request('/api/surveys/admin/recipients?course=other',null,nextCookie)).json();
+ assert(!other.recipients.some(a=>a.id===person.id));
+ const publicForm=await (await h.request('/api/surveys/form?course=weekend-b')).text();
+ assert(!publicForm.includes(contact.name));assert(!publicForm.includes('01055556666'));
+ const prepared=prepareSurveySms(h.state(),{courseId:'weekend-b',applicationIds:[person.id]},'https://portal.test');
+ assert.equal(prepared.messages[0].to,'01055556666');
+ assert.throws(()=>prepareSurveySms(h.state(),{courseId:'other',applicationIds:[person.id]},'https://portal.test'));
+ const send=await h.request('/api/sms/survey',{courseId:'weekend-b',applicationIds:[person.id]},nextCookie,{'Idempotency-Key':'manual-contact-sms-test-001'});
+ assert.equal(send.status,200);assert.equal(h.smsCalls.length,1);assert.equal(h.smsCalls[0].messages[0].to,'01055556666');
 });
