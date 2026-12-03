@@ -86,3 +86,62 @@ function doPost(e){
  }catch(error){return response_({ok:false,status:error.status||503,error:error.message||'저장소 오류'})}
  finally{if(lockAcquired)lock.releaseLock()}
 }
+
+// Visible, read-only projection. Never runs in the response-saving request.
+const SURVEY_VIEW_DEFAULT_QUESTIONS=['이번 교육에 전반적으로 만족한다.','교육 내용은 나의 학습 목적과 기대에 부합했다.','강사는 내용을 이해하기 쉽게 설명했다.','실습과 예제는 도구의 사용법을 익히는 데 도움이 되었다.','교육의 진행 속도는 적절했다.','교육 운영시간(4시간)은 적절했다.','교육을 통해 배운 기능을 스스로 활용할 자신이 생겼다.','배운 내용을 실제 업무에 활용할 수 있을 것 같다.','교육 장소와 실습 환경에 만족한다.'];
+const SURVEY_VIEW_DEFAULT_TEXT=['배운 내용 중 업무에 가장 먼저 활용하고 싶은 것은 무엇입니까?','교육에서 개선하거나 추가했으면 하는 내용은 무엇입니까?'];
+const SURVEY_VIEW_HEADERS=['교육과정','교육종료일','설문제목','설문버전','응답번호(익명)','응답일시(한국시간)','문항유형','문항번호','문항내용','강사명','점수(1~5)','서술 응답'];
+function surveyViewRows_(state){
+ const surveys=state._surveys||{},rows=[],courses=new Map((surveys.sessions||[]).map(c=>[c.id,c]));
+ for(const c of state.courses||[])courses.set(c.id,c);
+ for(const r of surveys.responses||[]){
+  const course=courses.get(r.courseId)||{id:r.courseId,title:'삭제된 교육과정'},session=(surveys.sessions||[]).find(c=>c.id===r.courseId);
+  const saved=(surveys.forms||[]).find(f=>f.courseId===r.courseId&&f.version===(r.version||1));
+  const teachers=saved?.teachers||session?.teachers||(session?.instructorId?[{id:session.instructorId,name:session.instructor||''}]:[...new Set([course.instructorId,...(course.instructorIds||[])].filter(Boolean))].map(id=>(state.instructors||[]).find(i=>i.id===id)).filter(Boolean).map(i=>({id:i.id,name:i.name})));
+  const form=saved||{title:'교육 만족도 설문',questions:SURVEY_VIEW_DEFAULT_QUESTIONS,textQuestions:SURVEY_VIEW_DEFAULT_TEXT,teacherIndex:2,teacherPrompt:'내용을 이해하기 쉽게 설명했다.'};
+  const stamp=new Date(r.submittedAt),date=!isNaN(stamp.getTime())?Utilities.formatDate(stamp,'Asia/Seoul','yyyy/MM/dd HH:mm:ss'):'';
+  const base=[course.title, String(course.endDate||course.date||'').replace(/-/g,'/'),form.title,r.version||1,'R-'+String(r.id||'').slice(0,12),date];
+  (form.questions||[]).forEach((q,i)=>{
+   const single=i===form.teacherIndex&&teachers.length===1;
+   rows.push(base.concat([single?'강사평가':'평가',i+1,single?(form.teacherPrompt||q):q,single?teachers[0].name:'',Number.isFinite(r.ratings?.[i])?r.ratings[i]:'','']));
+  });
+  if(teachers.length>1||form.teacherIndex<0)teachers.forEach((teacher,i)=>{
+   const score=r.teacherRatings?.find(t=>t.instructorId===teacher.id)?.score;
+   rows.push(base.concat(['강사평가','강사'+(i+1),form.teacherPrompt||'내용을 이해하기 쉽게 설명했다.',teacher.name,Number.isFinite(score)?score:'','']));
+  });
+  (form.textQuestions||[]).forEach((q,i)=>rows.push(base.concat(['서술형','서술'+(i+1),q,'','',i?r.improvement||'':r.application||''])));
+ }
+ return rows;
+}
+function surveyViewSheet_(book){
+ const existing=book.getSheets().find(s=>s.getDeveloperMetadata().some(m=>m.getKey()==='HRD_SURVEY_VIEW'&&m.getValue()==='responses'));
+ if(existing)return existing;
+ let name='설문응답',suffix=1;
+ while(book.getSheetByName(name))name='설문응답_자동'+(suffix++===1?'':suffix-1);
+ const sheet=book.insertSheet(name);sheet.addDeveloperMetadata('HRD_SURVEY_VIEW','responses');return sheet;
+}
+function syncSurveyResponseView_(force){
+ const lock=LockService.getUserLock();if(!lock.tryLock(1))return {skipped:true};
+ try{
+  const book=book_(),properties=PropertiesService.getScriptProperties(),source=book.getSheetByName('_저장소');
+  const revision=String(source.getRange(1,1).getDisplayValues()[0][0]);
+  if(!force&&properties.getProperty('SURVEY_VIEW_REVISION')===revision)return {skipped:true};
+  const record=read_(book),rows=surveyViewRows_(record.state),sheet=surveyViewSheet_(book),width=SURVEY_VIEW_HEADERS.length;
+  if(sheet.getMaxColumns()<width)sheet.insertColumnsAfter(sheet.getMaxColumns(),width-sheet.getMaxColumns());
+  if(sheet.getMaxRows()<rows.length+1)sheet.insertRowsAfter(sheet.getMaxRows(),rows.length+1-sheet.getMaxRows());
+  const values=[SURVEY_VIEW_HEADERS].concat(rows.map(row=>row.map((value,i)=>i===10&&typeof value==='number'?value:viewValue_(value))));
+  sheet.getRange(1,1,values.length,width).setNumberFormat('@').setValues(values);
+  const previousRows=sheet.getLastRow();if(previousRows>values.length)sheet.getRange(values.length+1,1,previousRows-values.length,width).clearContent();
+  sheet.getRange(1,1,1,width).setFontWeight('bold').setBackground('#2d0f64').setFontColor('#ffffff');sheet.setFrozenRows(1);
+  sheet.setColumnWidth(1,330);sheet.setColumnWidths(2,7,150);sheet.setColumnWidth(9,400);sheet.setColumnWidth(10,150);sheet.setColumnWidth(11,95);sheet.setColumnWidth(12,400);
+  if(rows.length){sheet.getRange(2,11,rows.length,1).setNumberFormat('0');const range=sheet.getRange(2,1,rows.length,width);if(range.setWrap)range.setWrap(true);if(range.setVerticalAlignment)range.setVerticalAlignment('top');}
+  if(sheet.getRange(1,1).setNote)sheet.getRange(1,1).setNote('설문 원본을 표로 보여 주는 자동 갱신용 시트입니다. 수정·삭제는 웹 관리자 화면에서 진행하세요. 매분 변경 여부를 확인하며 자동 갱신합니다.');
+  if(sheet.getFilter&&!sheet.getFilter()){const area=sheet.getRange(1,1,sheet.getMaxRows(),width);if(area.createFilter)area.createFilter();}
+  if(sheet.showSheet)sheet.showSheet();
+  SpreadsheetApp.flush();properties.setProperty('SURVEY_VIEW_REVISION',String(record.revision));
+  return {sheetName:sheet.getName(),responses:(record.state._surveys?.responses||[]).length,rows:rows.length,spreadsheetUrl:book.getUrl?book.getUrl()+'#gid='+sheet.getSheetId():''};
+ }finally{lock.releaseLock()}
+}
+function syncSurveyResponseView(){return syncSurveyResponseView_(false)}
+function refreshSurveyResponseView(){const result=syncSurveyResponseView_(true);console.log(JSON.stringify(result));return result}
+function installSurveyResponseView(){return refreshSurveyResponseView()}
