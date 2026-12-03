@@ -72,7 +72,9 @@ const response=(id='a'.repeat(32))=>({courseId:'weekend-b',responseId:id,version
 
 test('공개 설문은 문항만 제공하고 관리자 결과는 인증하며 9문항과 범위를 검증한다',async t=>{
   const h=await harness(t);
-  const form=await (await h.request('/api/surveys/form?course=weekend-b')).json();
+  const formResponse=await h.request('/api/surveys/form?course=weekend-b');
+  assert.equal(formResponse.headers.get('Server-Timing'),'storage-mode;desc="standard"');
+  const form=await formResponse.json();
   assert.equal(form.questions.length,9);assert(form.questions.includes('교육 운영시간(4시간)은 적절했다.'));
   assert.equal(form.course.instructor,'검증 강사');assert.equal(form.course.date,'2026-12-12');
   assert.equal(form.open,true);assert(!JSON.stringify(form).includes('a1'));

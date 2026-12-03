@@ -253,6 +253,7 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
         if(url.pathname==='/api/surveys/admin/design'){
           reply(res,200,{course:courseView(course,state),form,assignedTeachers:courseTeachers(state,id),epoch:epochFor(state,id),versions:versionsFor(state,id)});return true;
         }
+        res.setHeader('Server-Timing','storage-mode;desc="'+(storage.store.supportsSurveyPatch?'survey-only':'standard')+'"');
         if (['/api/surveys/form','/api/surveys/admin/preview'].includes(url.pathname)) reply(res, 200, {
           course: courseView(course, state), open: url.pathname.endsWith('/preview') || isOpen(state, course),
           ...form,epoch:epochFor(state,id),simulation:url.pathname.endsWith('/preview')
