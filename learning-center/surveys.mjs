@@ -183,7 +183,7 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
           } catch (error) { outcomes.push({error}); }
         }
         return changed;
-      }, latest => checks.every(check=>check(latest)));
+      }, latest => checks.every(check=>check(latest)),{surveyOnly:true});
       remember(savedState);
       batch.forEach((item, i) => outcomes[i].error ? item.reject(outcomes[i].error) : item.resolve({...outcomes[i],state:savedState}));
     } catch (error) { batch.forEach(item => item.reject(error)); }
@@ -290,7 +290,7 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
           latest._surveys ||= {configs:[],responses:[]};latest._surveys.forms ||= [];
           if(latest._surveys.forms.length>=500)throw fail('설문 버전 저장 한도에 도달했습니다.',409);
           version=current.version+1;latest._surveys.forms.push({courseId,version,...fields,createdAt:new Date().toISOString()});
-        },latest=>{const saved=formFor(latest,courseId,version);return saved&&Object.keys(fields).every(key=>JSON.stringify(saved[key])===JSON.stringify(fields[key]));});
+        },latest=>{const saved=formFor(latest,courseId,version);return saved&&Object.keys(fields).every(key=>JSON.stringify(saved[key])===JSON.stringify(fields[key]));},{surveyOnly:true});
         remember(state);reply(res,200,{ok:true,form:formFor(state,courseId,version)});return true;
       }
       if(url.pathname==='/api/surveys/admin/reset'){
@@ -306,7 +306,7 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
           latest._surveys.responses=(latest._surveys.responses||[]).filter(r=>r.courseId!==courseId);
           latest._surveys.configs=(latest._surveys.configs||[]).filter(c=>c.courseId!==courseId);
           latest._surveys.configs.push({...current,courseId,epoch:(current.epoch||0)+1,resetRequestId:body.requestId,resetAt:new Date().toISOString()});
-        },latest=>configFor(latest,courseId)?.resetRequestId===body.requestId);
+        },latest=>configFor(latest,courseId)?.resetRequestId===body.requestId,{surveyOnly:true});
         remember(state);reply(res,200,{ok:true,deleted,epoch:epochFor(state,courseId)});return true;
       }
       if(url.pathname==='/api/surveys/admin/simulate'){
@@ -370,7 +370,7 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
           const current=configFor(state,courseId);
           state._surveys.configs = (state._surveys.configs || []).filter(c => c.courseId !== courseId);
           state._surveys.configs.push({...current,courseId, open: body.open});
-        });
+        },undefined,{surveyOnly:true});
         remember(savedState); reply(res, 200, {ok: true}); return true;
       }
       if (url.pathname !== '/api/surveys/submit') throw fail('요청 경로를 찾을 수 없습니다.', 404);

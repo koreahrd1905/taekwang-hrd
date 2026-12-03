@@ -11,8 +11,30 @@ function response_(value){return ContentService.createTextOutput(JSON.stringify(
 function setupSheets(){const book=book_();for(const config of Object.values(SCHEMA)){let sheet=book.getSheetByName(config.name)||book.insertSheet(config.name);sheet.getRange(1,1,1,config.labels.length).setValues([config.labels]).setFontWeight('bold').setBackground('#2c2722').setFontColor('#ffffff');sheet.setFrozenRows(1);sheet.getRange(1,1,Math.max(2,sheet.getMaxRows()),config.labels.length).setNumberFormat('@')}
  let state=book.getSheetByName('_저장소');if(!state){state=book.insertSheet('_저장소');state.getRange(1,1,1,2).setValues([['1','2']]);const initial=JSON.stringify({courses:[],apps:[],instructors:[]});state.getRange(2,1,1,2).setValues([['1',initial]]);state.hideSheet()}
 }
-function read_(book){const sheet=book.getSheetByName('_저장소');if(!sheet)throw Error('setupSheets를 먼저 실행하세요.');const pointer=sheet.getRange(1,1,1,2).getDisplayValues()[0],row=Number(pointer[1]);const values=sheet.getRange(row,1,1,sheet.getLastColumn()).getValues()[0];if(String(values[0])!==String(pointer[0]))throw Error('저장소 버전 불일치');return {revision:Number(pointer[0]),state:JSON.parse(values.slice(1).join(''))}}
-function commit_(book,previous,state,oldState,compactResponse){if(state&&typeof state==='object'&&!Array.isArray(state))delete state.revision;validateState_(state);const sheet=book.getSheetByName('_저장소'),pointer=sheet.getRange(1,1,1,2).getDisplayValues()[0],row=Number(pointer[1])===2?3:2,revision=previous+1,text=JSON.stringify(state),chunks=[];if(text.length>6000000)error_('저장소가 커졌습니다. 사진 크기와 데이터를 정리하세요.',413);for(let i=0;i<text.length;i+=40000)chunks.push(text.slice(i,i+40000));const count=1+chunks.length;if(sheet.getMaxColumns()<count)sheet.insertColumnsAfter(sheet.getMaxColumns(),count-sheet.getMaxColumns());sheet.getRange(row,1,1,sheet.getLastColumn()).clearContent();sheet.getRange(row,1,1,count).setNumberFormat('@').setValues([[String(revision)].concat(chunks)]);SpreadsheetApp.flush();sheet.getRange(1,1,1,2).setValues([[String(revision),String(row)]]);SpreadsheetApp.flush();let warning='';try{project_(book,state,oldState)}catch(e){warning='데이터 저장은 완료했지만 보기용 탭 갱신에 실패했습니다. syncViewSheets를 실행하세요.'}return compactResponse?{revision,warning}:{revision,courses:state.courses,apps:state.apps,instructors:state.instructors,warning}}
+function read_(book){const sheet=book.getSheetByName('_저장소');if(!sheet)throw Error('setupSheets를 먼저 실행하세요.');const pointer=sheet.getRange(1,1,1,2).getDisplayValues()[0],row=Number(pointer[1]),width=sheet.getLastColumn();const values=sheet.getRange(row,1,1,width).getValues()[0];if(String(values[0])!==String(pointer[0]))throw Error('저장소 버전 불일치');return {revision:Number(pointer[0]),row,width,state:JSON.parse(values.slice(1).join(''))}}
+function commit_(book,previous,state,oldState,compactResponse,options){
+ options=options||{};if(state&&typeof state==='object'&&!Array.isArray(state)){delete state.revision;delete state._storageCapabilities}
+ if(!options.surveyOnly)validateState_(state);
+ const sheet=book.getSheetByName('_저장소'),pointer=options.record?[String(previous),String(options.record.row)]:sheet.getRange(1,1,1,2).getDisplayValues()[0],row=Number(pointer[1])===2?3:2,revision=previous+1,text=JSON.stringify(state),chunks=[];
+ if(text.length>6000000)error_('저장소가 커졌습니다. 사진 크기와 데이터를 정리하세요.',413);
+ for(let i=0;i<text.length;i+=40000)chunks.push(text.slice(i,i+40000));
+ const count=1+chunks.length,width=Math.max(count,options.record?options.record.width:sheet.getLastColumn());
+ if(sheet.getMaxColumns()<width)sheet.insertColumnsAfter(sheet.getMaxColumns(),width-sheet.getMaxColumns());
+ // Write the inactive slot and its unused trailing cells in one call.
+ // Keep both flushes: acknowledgment must follow the durable pointer switch.
+ sheet.getRange(row,1,1,width).setNumberFormat('@').setValues([[String(revision)].concat(chunks,Array(width-count).fill(''))]);SpreadsheetApp.flush();
+ sheet.getRange(1,1,1,2).setValues([[String(revision),String(row)]]);SpreadsheetApp.flush();
+ let warning='';if(!options.surveyOnly)try{project_(book,state,oldState)}catch(e){warning='데이터 저장은 완료했지만 보기용 탭 갱신에 실패했습니다. syncViewSheets를 실행하세요.'}
+ return compactResponse?{revision,warning}:{revision,courses:state.courses,apps:state.apps,instructors:state.instructors,warning};
+}
+function surveyPatch_(book,record,payload){
+ if(!payload||Number(payload.revision)!==record.revision)error_('다른 사용자가 데이터를 변경했습니다. 새로고침 후 다시 저장하세요.',409);
+ const surveys=payload.surveys;
+ if(!surveys||typeof surveys!=='object'||Array.isArray(surveys))error_('설문 저장 형식을 확인하세요.',400);
+ for(const key of ['configs','responses','sessions','contacts','forms'])if(surveys[key]!==undefined&&(!Array.isArray(surveys[key])||surveys[key].length>10000))error_('설문 저장 형식을 확인하세요.',400);
+ const state=Object.assign({},record.state,{_surveys:surveys});
+ return commit_(book,record.revision,state,record.state,true,{surveyOnly:true,record});
+}
 function viewValue_(value){value=value===undefined||value===null?'':String(value);return /^[=+@-]/.test(value)?"'"+value:value}
 function applicationView_(a,state){const c=state.courses.find(c=>c.id===a.courseId);let time=a.createdTime||'';if(!time&&a.createdAt){const stamp=new Date(a.createdAt);if(!isNaN(stamp.getTime()))time=Utilities.formatDate(stamp,'Asia/Seoul','HH:mm:ss')}return Object.assign({},a,{courseTitle:c?c.title:'삭제된 과정',createdTime:time})}
 function writeView_(sheet,config,items){const n=config.fields.length;if(sheet.getMaxColumns()<n)sheet.insertColumnsAfter(sheet.getMaxColumns(),n-sheet.getMaxColumns());const oldHeader=sheet.getRange(1,1,1,n).getDisplayValues()[0];if(JSON.stringify(oldHeader)!==JSON.stringify(config.labels))sheet.getRange(1,1,1,n).setValues([config.labels]).setFontWeight('bold').setBackground('#2c2722').setFontColor('#ffffff');const rows=items.map(item=>config.fields.map(k=>viewValue_(item[k]))),oldCount=Math.max(0,sheet.getLastRow()-1),old=oldCount?sheet.getRange(2,1,oldCount,n).getValues():[];if(JSON.stringify(old)!==JSON.stringify(rows)){if(sheet.getMaxRows()<rows.length+1)sheet.insertRowsAfter(sheet.getMaxRows(),rows.length+1-sheet.getMaxRows());if(oldCount)sheet.getRange(2,1,oldCount,n).clearContent();if(rows.length)sheet.getRange(2,1,rows.length,n).setNumberFormat('@').setValues(rows)}sheet.setFrozenRows(1)}
@@ -42,7 +64,7 @@ function doPost(e){
   const expected=Utilities.computeHmacSha256Signature(envelope.timestamp+'.'+envelope.body,secret).map(b=>('0'+((b+256)%256).toString(16)).slice(-2)).join('');
   if(expected!==envelope.signature)error_('저장소 인증 실패',403);
   const request=JSON.parse(Utilities.newBlob(Utilities.base64Decode(envelope.body)).getDataAsString('UTF-8'));
-  const action=request.action,mutating=['apply','save','reset'].includes(action);
+  const action=request.action,mutating=['apply','save','saveSurvey','reset'].includes(action);
   if(!mutating&&!['public','admin'].includes(action))error_('지원하지 않는 요청',400);
   // _저장소는 두 행을 번갈아 기록하고 포인터를 마지막에 전환합니다.
   // 따라서 public/admin 조회는 쓰기 잠금을 기다리지 않아도 완성된 버전을 읽습니다.
@@ -53,7 +75,8 @@ function doPost(e){
   }
   const book=book_(),record=read_(book);let data;
   if(action==='public')data=public_(record);
-  else if(action==='admin')data=Object.assign({},record.state,{revision:record.revision});
+  else if(action==='admin')data=Object.assign({},record.state,{revision:record.revision,_storageCapabilities:{surveyPatch:1}});
+  else if(action==='saveSurvey')data=surveyPatch_(book,record,request.payload);
   else if(action==='apply')data=apply_(book,record,request.payload.application);
   else if(action==='save'||action==='reset'){
    if(Number(request.payload.revision)!==record.revision)error_('다른 사용자가 데이터를 변경했습니다. 새로고침 후 다시 저장하세요.',409);

@@ -103,3 +103,30 @@ test('기존 Apps Script는 설문 확장 데이터를 영구 보존하며 공�
  assert.equal(call('apply',{application}).ok,true);
  assert.equal(call('admin').data._surveys.responses.length,1);
 });
+
+test('설문 전용 저장은 첨부·신청·인증자료를 재전송하지 않고 구글의 기존 자료를 보존한다',async()=>{
+ const remote=gas(),state=initial();state.courses[0].curriculumArtwork='data:application/pdf;base64,'+'A'.repeat(300000);state.instructors=[{id:'i1',name:'검증 강사',company:'연구소',photo:'data:image/png;base64,'+'A'.repeat(80000)}];state.courses[0].instructorId='i1';state._adminAuth={hash:'keep-secret'};state.cancellationHistory=[{id:'kept-history'}];remote.call('save',{revision:1,state});
+ const requests=[];let disconnected=false;
+ const routes=createStorageRoutes({env:{GOOGLE_SHEETS_WEB_APP_URL:'https://script.google.com/macros/s/test-deployment/exec',GOOGLE_SHEETS_SHARED_SECRET:secret},adminAuth:{authenticated:()=>true},fetcher:async(_url,options)=>{const e=JSON.parse(options.body),request=JSON.parse(Buffer.from(e.body,'base64').toString());requests.push(request);const result=remote.call(request.action,request.payload);if(disconnected&&request.action==='saveSurvey'){disconnected=false;throw Error('mock response lost after save');}return Response.json(result);},reply(){}});
+ const before=await routes.store.call('admin');assert.equal(routes.store.supportsSurveyPatch,true);assert(!('_storageCapabilities' in before));routes.remember(before);
+ const surveys={configs:[],responses:[{id:'speed-test-response',courseId:'c1',ratings:Array(9).fill(5)}]};
+ disconnected=true;
+ const saved=await routes.mutate(next=>{next._surveys=surveys;},latest=>latest._surveys?.responses?.some(r=>r.id==='speed-test-response'),{surveyOnly:true});
+ assert.equal(saved._surveys.responses.length,1);assert.deepEqual(requests.map(r=>r.action),['admin','saveSurvey','admin']);
+ const patch=requests.find(r=>r.action==='saveSurvey');assert(!('state' in patch.payload));assert(!JSON.stringify(patch).includes('keep-secret'));assert.equal(patch.payload.surveys.responses.length,1);
+ assert(Buffer.byteLength(JSON.stringify(patch.payload))<Buffer.byteLength(JSON.stringify(state))/100,'설문만 전송하여 예제의 전송량을 99% 이상 줄인다');
+ const result=remote.call('admin').data;for(const key of ['courses','apps','instructors','_adminAuth','cancellationHistory'])assert.deepEqual(result[key],state[key]);
+ assert.equal(remote.call('saveSurvey',{revision:1,surveys}).status,409);
+ assert.equal(remote.call('saveSurvey',{revision:result.revision,surveys:{responses:'invalid'}}).status,400);
+ await assert.rejects(routes.mutate(next=>{next.courses[0].title='불허 범위';},undefined,{surveyOnly:true}),/저장 범위/);
+});
+
+test('이전 Apps Script에서는 기존 방식으로 저장하고 스크립트 롤백 시 안전하게 한 번 전환한다',async()=>{
+ const remote=gas();remote.call('save',{revision:1,state:initial()});const actions=[];let legacy=true;
+ const routes=createStorageRoutes({env:{GOOGLE_SHEETS_WEB_APP_URL:'https://script.google.com/macros/s/test-deployment/exec',GOOGLE_SHEETS_SHARED_SECRET:secret},adminAuth:{authenticated:()=>true},fetcher:async(_url,options)=>{const e=JSON.parse(options.body),r=JSON.parse(Buffer.from(e.body,'base64').toString());actions.push(r.action);if(legacy&&r.action==='saveSurvey')return Response.json({ok:false,status:400,error:'지원하지 않는 요청'});const result=remote.call(r.action,r.payload);if(legacy&&r.action==='admin')delete result.data._storageCapabilities;return Response.json(result);},reply(){}});
+ routes.remember(await routes.store.call('admin'));assert.equal(routes.store.supportsSurveyPatch,false);
+ await routes.mutate(state=>{state._surveys={configs:[],responses:[]};},undefined,{surveyOnly:true});assert.equal(actions.at(-1),'save');
+ legacy=false;routes.remember(await routes.store.call('admin'));assert.equal(routes.store.supportsSurveyPatch,true);
+ legacy=true;await routes.mutate(state=>{state._surveys.configs.push({courseId:'c1',open:true});},undefined,{surveyOnly:true});assert.deepEqual(actions.slice(-2),['saveSurvey','save']);assert.equal(routes.store.supportsSurveyPatch,false);
+ await routes.mutate(state=>{state._surveys.configs[0].open=false;},undefined,{surveyOnly:true});assert.equal(actions.at(-1),'save');
+});
