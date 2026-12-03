@@ -136,16 +136,25 @@ test('설문응답 표는 문항·강사별 점수와 서술을 표시하되 개
  state.apps=[{id:'a1',courseId:'c1',name:'비공개 교육생',status:'승인',phone:'01012345678',email:'private@example.com'}];
  state._surveys={forms:[{courseId:'c1',version:2,title:'맞춤 설문',questions:['종합 만족','강의 설명','업무 활용'],textQuestions:['활용 계획','개선 의견'],teachers:[{id:'i1',name:'강사 하나'},{id:'i2',name:'강사 둘'}],teacherIndex:1,teacherPrompt:'이해하기 쉽게 설명했다.'}],responses:[{id:'anonymous-response-001',courseId:'c1',version:2,submittedAt:'2026-12-03T01:00:00Z',ratings:[5,4,3],teacherRatings:[{instructorId:'i1',score:5},{instructorId:'i2',score:2}],application:'=IMPORTDATA("https://invalid.test")',improvement:'실습 확대'}],contacts:[{id:'manual-private',phone:'01099998888'}]};
  remote.call('save',{revision:1,state});const before=remote.call('admin').data;
- const result=remote.installView();assert.equal(result.sheetName,'설문응답');assert.equal(result.responses,1);assert.equal(result.rows,7);
- const sheet=remote.sheets.get('설문응답'),rows=sheet.getRange(1,1,8,12).getValues();
- assert.equal(rows[0][0],'교육과정');assert.equal(rows[1][1],'2099/01/02');assert.equal(rows[1][10],5);assert.equal(typeof rows[1][10],'number');
- assert(rows.some(r=>r[9]==='강사 둘'&&r[10]===2));assert(rows.some(r=>r[11]==='실습 확대'));assert(rows.some(r=>String(r[11]).startsWith("'=IMPORTDATA")));
+ const result=remote.installView();assert.equal(result.sheetName,'설문응답');assert.equal(result.responses,1);assert.equal(result.rows,1);
+ const sheet=remote.sheets.get('설문응답'),rows=sheet.getRange(1,1,2,13).getValues();
+ assert.equal(rows[0][0],'교육과정');assert.equal(rows[1][1],'2099/01/02');assert.equal(rows[0][6],'1. 종합 만족');assert.equal(rows[1][6],5);assert.equal(typeof rows[1][6],'number');
+ assert(rows[0][10].includes('강사 둘'));assert.equal(rows[1][10],2);assert.equal(rows[1][12],'실습 확대');assert(String(rows[1][11]).startsWith("'=IMPORTDATA"));
  const text=JSON.stringify(rows);for(const privateValue of ['비공개 교육생','01012345678','private@example.com','01099998888'])assert(!text.includes(privateValue));
  assert.deepEqual(remote.call('admin').data,before);remote.installView();assert.equal(Array.from(remote.sheets.values()).filter(s=>s.metadata.some(m=>m.key==='HRD_SURVEY_VIEW')).length,1);assert.equal(remote.syncView().skipped,true);
- const surveys=structuredClone(state._surveys);surveys.responses=[];remote.call('saveSurvey',{revision:before.revision,surveys});remote.syncView();assert(sheet.getRange(2,1,7,12).getValues().every(r=>r.every(v=>v==='')));
+ const surveys=structuredClone(state._surveys);surveys.responses=[];remote.call('saveSurvey',{revision:before.revision,surveys});remote.syncView();assert(sheet.getRange(2,1,7,13).getValues().every(r=>r.every(v=>v==='')));
 });
 
 test('기존 설문응답 탭이 있으면 덮어쓰지 않고 별도 자동 표를 만든다',()=>{
  const remote=gas();const userSheet=new Sheet('설문응답');userSheet.getRange(1,1).setValues([['사용자가 만든 자료']]);remote.sheets.set('설문응답',userSheet);
  remote.call('save',{revision:1,state:initial()});const result=remote.installView();assert.equal(result.sheetName,'설문응답_자동');assert.equal(userSheet.getRange(1,1).getValues()[0][0],'사용자가 만든 자료');assert.equal(result.rows,0);
+});
+
+
+test('설문응답 가로 표는 여러 응답을 행으로 구분하고 변경된 문항과 기본 서술형을 분리한다',()=>{
+ const remote=gas(),state=initial();state._surveys={forms:[{courseId:'c1',version:2,title:'변경 설문',questions:['변경된 만족도'],textQuestions:['새 활용 질문','새 개선 질문'],teacherIndex:-1,teachers:[]}],responses:[{id:'first',courseId:'c1',version:1,ratings:Array(9).fill(4),application:'계획 A',improvement:'개선 A'},{id:'second',courseId:'c1',version:2,ratings:[2],application:'계획 B',improvement:'개선 B'}]};
+ remote.call('save',{revision:1,state});const result=remote.installView(),sheet=remote.sheets.get('설문응답'),rows=sheet.getRange(1,1,3,sheet.getLastColumn()).getValues();assert.equal(result.rows,2);
+ assert.equal(rows[0][6],'1. 이번 교육에 전반적으로 만족한다.');assert.equal(rows[1][6],4);assert.equal(rows[2][6],'');
+ const changed=rows[0].indexOf('1. 변경된 만족도');assert.equal(rows[1][changed],'');assert.equal(rows[2][changed],2);
+ const text=rows[0].indexOf('서술형 2. 새 개선 질문');assert.equal(rows[2][text],'개선 B');assert.equal(rows[1][text],'');
 });
