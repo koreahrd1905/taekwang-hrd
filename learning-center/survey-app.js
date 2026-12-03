@@ -41,7 +41,7 @@
       writeLocal(prefix + '-id', responseId);
     }
     const heading = '<div class="surface"><p class="brand">태광러닝센터</p><h1>'+esc(data.title)+'</h1>'+(simulation?'<p class="notice"><strong>관리자 시뮬레이션</strong> · 실제 응답과 분석 결과에는 저장되지 않습니다. 같은 기기에서 반복할 수 있습니다.</p>':'')+'<p><strong>' +
-      esc(data.course.title) + '</strong></p><p class="muted">교육일 ' + esc(data.course.date) + ' · 강사 ' + esc(data.course.instructor) + ' · 응답 약 3분</p></div>';
+      esc(data.course.title) + '</strong></p><p class="muted">교육일 ' + esc(data.course.date) + ' · 강사 ' + esc(data.course.instructor) + ' · 응답 약1분</p></div>';
     const complete = () => {
       if(simulation){app.innerHTML=heading+'<section class="surface" role="status"><h2>시뮬레이션을 완료했습니다.</h2><p>실제 설문 응답과 집계에는 반영되지 않았습니다.</p><button id="repeatSimulation" class="primary">다시 시뮬레이션</button></section>';document.getElementById('repeatSimulation').onclick=()=>learner().catch(error=>{app.textContent=error.message;});return;}
       app.innerHTML = heading + '<section class="surface" role="status"><h2>응답이 저장되었습니다.</h2><p>참여해 주셔서 감사합니다. 의견은 앞으로의 교육 개선에 활용하겠습니다.</p><a class="button" href="/">교육 과정 목록</a></section>';
