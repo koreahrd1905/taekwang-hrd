@@ -589,3 +589,14 @@ test('직접추가 삭제는 관리자와 현재 과정에 한정하며 신청·
  const retry=await h.request('/api/surveys/admin/contacts/delete',payload,cookie);assert.equal(retry.status,200);assert.equal((await retry.json()).deleted,false);
  await h.restart();const nextCookie=await h.login();const roster=await (await h.request('/api/surveys/admin/recipients?course=weekend-b',null,nextCookie)).json();assert(!roster.recipients.some(a=>a.id===payload.contactId));
 });
+
+
+test('설문 기본 문자는 과정명·교육종료일·1분 안내와 해당 과정 URL을 표시한다',async t=>{
+ const state=smsState();state.courses[0].endDate='2026-12-13';
+ const h=await harness(t,state),cookie=await h.login();
+ const result=await (await h.request('/api/surveys/admin/recipients?course=weekend-b',null,cookie)).json();
+ const expected='[태광러닝센터 | 교육 만족도 설문]\n「'+state.courses[0].title+'」(2026/12/13)\n\n교육 개선을 위한 설문에 참여해 주세요. 약 1분 소요됩니다.\n아래 주소를 누르면 바로 응답할 수 있습니다.\n';
+ assert(result.message.startsWith(expected));assert(result.message.endsWith('/survey?course=weekend-b'));
+ const prepared=prepareSurveySms(state,{courseId:'weekend-b',applicationIds:['r1']},'https://portal.test');assert.equal(prepared.messages[0].text,expected+'https://portal.test/survey?course=weekend-b');
+ delete state.courses[0].endDate;assert(prepareSurveySms(state,{courseId:'weekend-b',applicationIds:['r1']},'https://portal.test').messages[0].text.includes('」(2026/12/12)'));
+});

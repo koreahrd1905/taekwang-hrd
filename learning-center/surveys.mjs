@@ -64,8 +64,9 @@ export function surveyRecipients(state, courseId) {
 }
 
 export function surveyInvitationText(course, origin, note = '') {
-  return '[태광러닝센터 | 교육 만족도 설문]\n「'+course.title+'」\n교육일: '+course.date+
-    '\n교육 개선을 위한 익명 설문에 참여해 주세요. 약 3분 소요됩니다.\n아래 주소를 누르면 바로 응답할 수 있습니다.\n'+
+  const endDate=String(course.endDate||course.date||'').replaceAll('-','/');
+  return '[태광러닝센터 | 교육 만족도 설문]\n「'+course.title+'」('+endDate+')'+
+    '\n\n교육 개선을 위한 설문에 참여해 주세요. 약 1분 소요됩니다.\n아래 주소를 누르면 바로 응답할 수 있습니다.\n'+
     new URL('/survey?course='+encodeURIComponent(course.id),origin).href+(note?'\n\n'+note:'');
 }
 
