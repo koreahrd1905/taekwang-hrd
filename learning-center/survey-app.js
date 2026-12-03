@@ -194,16 +194,32 @@
     };
     const renderRows=()=>{
       const items=visible();
-      rows.innerHTML=items.length?items.map(a=>'<tr><td><input type="checkbox" data-survey-recipient="'+esc(a.id)+'" aria-label="'+esc(a.name)+' 문자 발송 대상 선택" '+(selected.has(a.id)?'checked ':'')+(!a.eligible||campaign?'disabled ':'')+'></td><td>'+esc(a.name)+'<br><span class="muted">'+esc(a.employeeId)+'</span></td><td>'+esc(a.company)+' / '+esc(a.department)+'</td><td>'+esc(a.phone)+'<br><span class="muted">'+esc(a.reason)+'</span></td><td>'+esc(a.status)+'</td></tr>').join(''):'<tr><td colspan="5">표시할 교육생이 없습니다.</td></tr>';
+      rows.innerHTML=items.length?items.map(a=>'<tr><td><input type="checkbox" data-survey-recipient="'+esc(a.id)+'" aria-label="'+esc(a.name)+' 문자 발송 대상 선택" '+(selected.has(a.id)?'checked ':'')+(!a.eligible||campaign?'disabled ':'')+'></td><td>'+esc(a.name)+'<br><span class="muted">'+esc(a.employeeId)+'</span></td><td>'+esc(a.company)+' / '+esc(a.department)+'</td><td>'+esc(a.phone)+'<br><span class="muted">'+esc(a.reason)+'</span></td><td>'+esc(a.status)+'</td><td>'+(a.status==='직접추가'?'<button type="button" class="danger-button" data-delete-survey-contact="'+esc(a.id)+'" aria-label="'+esc(a.name)+' 직접추가 명단 삭제" '+(sending||savingContact||campaign?'disabled':'')+'>삭제</button>':'')+'</td></tr>').join(''):'<tr><td colspan="6">표시할 교육생이 없습니다.</td></tr>';
       rows.querySelectorAll('[data-survey-recipient]').forEach(box=>box.onchange=()=>{
         box.checked?selected.add(box.dataset.surveyRecipient):selected.delete(box.dataset.surveyRecipient);preview();
       });
+      rows.querySelectorAll('[data-delete-survey-contact]').forEach(button=>button.onclick=()=>removeContact(button.dataset.deleteSurveyContact));
       preview();
     };
     const lock=value=>{
       for(const control of [select,search,filter,selectAll,body,attach,document.getElementById('resetSurveySmsBody'),document.getElementById('refreshSmsRecipients'),contactSave,...contactFields])control.disabled=value;
       rows.querySelectorAll('input').forEach(box=>box.disabled=value||!metadata?.recipients.find(a=>a.id===box.dataset.surveyRecipient)?.eligible);
+      rows.querySelectorAll('[data-delete-survey-contact]').forEach(button=>button.disabled=value||Boolean(campaign));
     };
+    async function removeContact(contactId){
+      if(sending||savingContact||campaign)return;
+      const person=metadata?.recipients.find(a=>a.id===contactId&&a.status==='직접추가');
+      if(!person||!confirm(person.name+'님의 직접추가 명단을 현재 과정에서 삭제하시겠습니까?'))return;
+      savingContact=true;lock(true);preview();status.textContent='직접추가 명단을 삭제하고 있습니다.';
+      try{
+        const result=await post('admin/contacts/delete',{courseId:select.value,contactId});
+        sequence++;metadata=result.roster;
+        const remaining=new Set(metadata.recipients.filter(a=>a.eligible).map(a=>a.id));
+        for(const id of selected)if(!remaining.has(id))selected.delete(id);
+        renderRows();status.textContent=result.deleted?'직접추가 명단을 삭제했습니다.':'이미 삭제된 명단입니다. 최신 목록을 반영했습니다.';
+      }catch(error){status.textContent=error.message;}
+      finally{savingContact=false;lock(false);preview();}
+    }
     const load=async()=>{
       if(sending||savingContact||campaign)return;
       const id=select.value,request=++sequence;
@@ -321,7 +337,7 @@
       '<section id="surveySmsPanel" class="surface no-print sms-panel" hidden><details id="surveySms"><summary>설문QR발송</summary><p class="muted">현재 과정의 교육생을 선택해 발송합니다. 취소·반려·취소신청 및 연락처 오류 건은 선택할 수 없습니다. 익명 설문이므로 개인별 응답 여부에 따른 선별은 제공하지 않습니다.</p>'+
       '<form id="manualSurveyRecipientForm" class="manual-recipient-form"><h3>발송 명단 직접 추가</h3><p class="muted">선택한 교육과정의 별도 발송 명단으로 저장합니다. 저장 후 아래 목록에서 체크해 발송하세요.</p><div class="manual-recipient-fields"><label>이름<input id="manualSurveyName" type="text" maxlength="100" required autocomplete="off"></label><label>회사<input id="manualSurveyCompany" type="text" maxlength="100" required autocomplete="off"></label><label>부서<input id="manualSurveyDepartment" type="text" maxlength="100" required autocomplete="off"></label><label>휴대폰 번호<input id="manualSurveyPhone" type="tel" inputmode="tel" maxlength="30" placeholder="010-1234-5678" required autocomplete="off"></label><button id="saveManualSurveyRecipient" type="submit" class="primary">명단 저장</button></div><p id="manualSurveyRecipientStatus" class="status-line" role="status" aria-live="polite"></p></form>'+
       '<div class="toolbar"><label for="surveySmsFilter">신청 상태</label><select id="surveySmsFilter" style="width:auto"><option value="승인">승인</option><option value="신청완료">신청완료</option><option value="직접추가">직접추가</option><option value="">전체 상태</option></select><input id="surveySmsSearch" type="search" placeholder="성명·사번·회사·연락처 검색" aria-label="문자 대상 검색"><button id="refreshSmsRecipients">명단 새로고침</button><span id="surveySmsSelection"></span></div>'+
-      '<div class="table-scroll recipient-table"><table><thead><tr><th><input type="checkbox" id="surveySmsSelectAll" aria-label="현재 목록 발송 가능 교육생 전체 선택"></th><th>성명 / 사번</th><th>회사 / 부서</th><th>휴대폰</th><th>상태</th></tr></thead><tbody id="surveySmsRows"><tr><td colspan="5">명단을 불러오고 있습니다.</td></tr></tbody></table></div>'+
+      '<div class="table-scroll recipient-table"><table><thead><tr><th><input type="checkbox" id="surveySmsSelectAll" aria-label="현재 목록 발송 가능 교육생 전체 선택"></th><th>성명 / 사번</th><th>회사 / 부서</th><th>휴대폰</th><th>상태</th><th>관리</th></tr></thead><tbody id="surveySmsRows"><tr><td colspan="6">명단을 불러오고 있습니다.</td></tr></tbody></table></div>'+
       '<label class="text-question" for="surveySmsBody">문자 내용 수정</label><textarea id="surveySmsBody" rows="9" maxlength="1800" placeholder="발송할 문자 내용을 입력하세요."></textarea><div class="toolbar"><button id="resetSurveySmsBody">기본 문구로 복원</button><span id="surveySmsLength" class="muted"></span></div><p class="muted">문자 본문 전체를 수정할 수 있습니다. 교육생이 바로 응답할 수 있도록 설문 접속 주소를 포함해 주세요.</p>'+
       '<p><label><input id="surveySmsImage" type="checkbox" checked> QR 이미지와 설문 주소 함께 보내기 · MMS</label></p><p class="muted">체크를 해제하면 설문 주소를 문자로 보냅니다. 발송 시 SOLAPI 요금이 발생합니다.</p><h3>문자 내용 미리보기</h3><pre id="surveySmsPreview" class="sms-preview"></pre>'+
       '<div class="toolbar"><button class="primary" id="sendSurveySms" disabled>선택 교육생에게 발송</button><button id="newSurveySms">새 발송 작성</button></div><p id="surveySmsStatus" class="sms-preview" role="status" aria-live="polite"></p></details></section><div id="surveyResults"></div>';

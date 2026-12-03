@@ -249,7 +249,7 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
  const node=id=>{
   if(!nodes.has(id))nodes.set(id,{value:'',checked:false,disabled:false,textContent:'',dataset:{},children:[],setAttribute(name,value){this[name]=value;},
    set innerHTML(value){this.html=value;this.children=Array.from(value.matchAll(/data-survey-recipient="([^"]+)"([^>]*)>/g),m=>({dataset:{surveyRecipient:m[1]},checked:m[2].includes('checked'),disabled:m[2].includes('disabled')}));},
-   get innerHTML(){return this.html||'';},querySelectorAll(){return this.children;}});
+   get innerHTML(){return this.html||'';},querySelectorAll(selector){if(selector==='[data-delete-survey-contact]'){this.deleteButtons ||= [];const ids=Array.from((this.html||'').matchAll(/data-delete-survey-contact="([^"]+)"/g),m=>m[1]);this.deleteButtons=ids.map(id=>this.deleteButtons.find(b=>b.dataset.deleteSurveyContact===id)||{dataset:{deleteSurveyContact:id},disabled:false});return this.deleteButtons;}return this.children;}});
   return nodes.get(id);
  };
  let sent=null,resolveRead,rosterReads=0,contactFailure=false,smsUncertain=false,nextId=0;
@@ -261,6 +261,7 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
  ]};
  const context={document:{getElementById:node},location:{search:'?admin=1'},URLSearchParams,AbortController,TextEncoder,setTimeout,clearTimeout,confirm:()=>true,
   crypto:{randomUUID:()=> 'survey-browser-test-'+(++nextId)},fetch:async(url,options)=>{
+   if(url.includes('admin/contacts/delete')){const data=JSON.parse(options.body);if(contactFailure)return Response.json({error:'모의 삭제 실패'},{status:503});metadata.recipients=metadata.recipients.filter(a=>a.id!==data.contactId);return Response.json({ok:true,deleted:true,roster:metadata});}
    if(url.includes('admin/contacts')){if(contactFailure)return Response.json({error:'모의 저장 실패'},{status:503});const data=JSON.parse(options.body);const contact={...data,id:'manual-ui-test',status:'직접추가',eligible:true};metadata.recipients.push(contact);return Response.json({ok:true,contact,roster:metadata});}
    if(url.includes('admin/recipients')){rosterReads++;resolveRead();return Response.json(metadata);}
    sent={url,options,body:JSON.parse(options.body)};sentRequests.push(sent);
@@ -325,6 +326,14 @@ test('문자 선택 화면은 현재 상태의 체크 대상만 전송하고 과
  const sendCount=sentRequests.length;
  await node('sendSurveySms').onclick();
  assert.equal(sentRequests.length,sendCount,'완료 후 재클릭해도 이전 대상을 자동 재발송하지 않는다');
+ const deletion=node('surveySmsRows').querySelectorAll('[data-delete-survey-contact]')[0];
+ assert(deletion,'직접추가 명단에만 삭제 버튼이 표시된다');
+ contactFailure=true;await deletion.onclick();assert(node('surveySmsRows').innerHTML.includes('추가 교육생'));assert.equal(node('surveySmsStatus').textContent,'모의 삭제 실패');
+ contactFailure=false;
+ node('surveySmsSelectAll').checked=true;node('surveySmsSelectAll').onchange();
+ const readsBeforeDelete=rosterReads;
+ await node('surveySmsRows').querySelectorAll('[data-delete-survey-contact]')[0].onclick();
+ assert(!node('surveySmsRows').innerHTML.includes('추가 교육생'));assert.equal(rosterReads,readsBeforeDelete);assert.equal(node('sendSurveySms').disabled,true);assert.equal(node('saveManualSurveyRecipient').disabled,false);
  select.value='another';reset();
  assert(node('surveySmsSelection').textContent.includes('선택 0명'));
  await new Promise(resolve=>setTimeout(resolve,0));
@@ -559,4 +568,24 @@ test('설문 편집 화면은 선택 과정의 제목·문항·강사 구성을 
  assert.equal(saved.courseId,'weekend-b');assert.equal(saved.baseVersion,1);assert.equal(saved.form.questions.length,3);assert.equal(onSaved,1);assert.equal(select.disabled,false);
  assert(node('surveyDesignStatus').textContent.includes('버전 2'));
  select.value='other';reset();assert.equal(node('surveyDesignTitle').value,'');assert(node('previewSurveyDesign').href.includes('course=other'));
+});
+
+
+test('직접추가 삭제는 관리자와 현재 과정에 한정하며 신청·설문 데이터는 보존한다',async t=>{
+ const h=await harness(t,smsState()),cookie=await h.login();
+ const contact={courseId:'weekend-b',requestId:'contact-delete-test-0001',name:'삭제 검증',company:'회사',department:'부서',phone:'01055556666'};
+ const saved=await (await h.request('/api/surveys/admin/contacts',contact,cookie)).json();
+ await h.request('/api/surveys/submit',response());
+ const apps=structuredClone(h.state().apps),surveys=structuredClone(h.state()._surveys.responses);
+ const payload={courseId:contact.courseId,contactId:saved.contact.id};
+ assert.equal((await h.request('/api/surveys/admin/contacts/delete',payload)).status,401);
+ assert.equal((await h.request('/api/surveys/admin/contacts/delete',{...payload,courseId:'other'},cookie)).status,404);
+ assert.equal((await h.request('/api/surveys/admin/contacts/delete',{...payload,contactId:'r1'},cookie)).status,400);
+ assert.equal(h.state()._surveys.contacts.length,1);
+ h.disconnect();const deleted=await h.request('/api/surveys/admin/contacts/delete',payload,cookie);assert.equal(deleted.status,200);const data=await deleted.json();assert.equal(data.deleted,true);
+ assert(!data.roster.recipients.some(a=>a.id===payload.contactId));assert.equal(h.state()._surveys.contacts.length,0);
+ assert.deepEqual(h.state().apps,apps);assert.deepEqual(h.state()._surveys.responses,surveys);
+ assert.throws(()=>prepareSurveySms(h.state(),{courseId:contact.courseId,applicationIds:[payload.contactId]},'https://portal.test'));
+ const retry=await h.request('/api/surveys/admin/contacts/delete',payload,cookie);assert.equal(retry.status,200);assert.equal((await retry.json()).deleted,false);
+ await h.restart();const nextCookie=await h.login();const roster=await (await h.request('/api/surveys/admin/recipients?course=weekend-b',null,nextCookie)).json();assert(!roster.recipients.some(a=>a.id===payload.contactId));
 });

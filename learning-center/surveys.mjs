@@ -315,6 +315,20 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
         for(const key of ['application','improvement'])if(body[key]!==undefined&&(typeof body[key]!=='string'||body[key].length>1000))throw fail('서술형 응답은 1,000자 이내로 입력하세요.');
         reply(res,200,{ok:true,simulation:true,average:body.ratings.reduce((a,b)=>a+b,0)/body.ratings.length});return true;
       }
+      if(url.pathname==='/api/surveys/admin/contacts/delete'){
+        if(typeof body.contactId!=='string'||!/^manual-[a-zA-Z0-9-]{16,80}$/.test(body.contactId))throw fail('삭제할 직접추가 명단을 확인하세요.');
+        let deleted=false;
+        const {state:savedState}=await enqueueChange(state=>{
+          if(!state.courses.some(c=>c.id===courseId))throw fail('교육과정을 찾을 수 없습니다.',404);
+          const contact=state._surveys?.contacts?.find(a=>a.id===body.contactId);
+          if(!contact){deleted=false;return false;}
+          if(contact.courseId!==courseId)throw fail('현재 과정의 직접추가 명단만 삭제할 수 있습니다.',404);
+          state._surveys.contacts=state._surveys.contacts.filter(a=>a.id!==body.contactId);deleted=true;
+        },latest=>!latest._surveys?.contacts?.some(a=>a.id===body.contactId&&a.courseId===courseId));
+        const course=savedState.courses.find(c=>c.id===courseId);
+        const roster={course:courseView(course,savedState),open:isOpen(savedState,course),message:surveyInvitationText(course,origin||url.origin),recipients:surveyRecipients(savedState,courseId)};
+        reply(res,200,{ok:true,deleted,roster});return true;
+      }
       if (url.pathname === '/api/surveys/admin/contacts') {
         const fields = {};
         for (const key of ['name','company','department','phone']) {
