@@ -20,8 +20,23 @@ const fail = (message, status = 400) => Object.assign(new Error(message), {statu
 const defaultCourse = c => c?.date === '2026-12-12' && /주말\s*B과정/.test(c.title);
 const configFor = (state, id) => state._surveys?.configs?.find(c => c.courseId === id);
 const isOpen = (state, course) => configFor(state, course.id)?.open ?? defaultCourse(course);
+const epochFor = (state,id) => configFor(state,id)?.epoch || 0;
+const courseTeachers=(state,id)=>{const c=state.courses.find(c=>c.id===id)||state._surveys?.sessions?.find(c=>c.id===id);if(!c)return [];if(c.teachers&&!state.courses.some(x=>x.id===id))return c.teachers;return [...new Set([c.instructorId,...(Array.isArray(c.instructorIds)?c.instructorIds:[])].filter(Boolean))].map(id=>state.instructors.find(i=>i.id===id)).filter(Boolean).map(i=>({id:i.id,name:i.name}));};
+const legacyTeachers=(state,id)=>{const saved=state._surveys?.sessions?.find(c=>c.id===id);return saved?.teachers||(saved?.instructorId?[{id:saved.instructorId,name:saved.instructor||state.instructors.find(i=>i.id===saved.instructorId)?.name||'미등록'}]:courseTeachers(state,id));};
+const defaultForm = (courseId,state) => ({courseId,teachers:legacyTeachers(state,courseId),version:1,teacherPrompt:'내용을 이해하기 쉽게 설명했다.',title:'교육 만족도 설문',intro:'교육 개선을 위한 익명 설문입니다. 솔직한 의견을 부탁드립니다.',questions:[...SURVEY_QUESTIONS],textQuestions:[...SURVEY_TEXT_QUESTIONS],overallIndex:0,teacherIndex:2,applicabilityIndex:7});
+const formsFor = (state,id) => [defaultForm(id,state),...(state._surveys?.forms || []).filter(f=>f.courseId===id)].sort((a,b)=>a.version-b.version);
+const formFor = (state,id,version) => {const forms=formsFor(state,id);return version===undefined?forms.at(-1):forms.find(f=>f.version===version);};
+const validateAnswers = (form,body) => {
+  if(!form || body.version!==form.version)throw fail('설문이 변경되었습니다. 화면을 새로고침한 뒤 다시 응답하세요.',409);
+  if(!Array.isArray(body.ratings)||body.ratings.length!==form.questions.length||body.ratings.some(r=>!Number.isInteger(r)||r<1||r>5))throw fail('모든 평가 문항에 1~5점을 선택해 주세요.');
+  const teachers=form.teachers||[];
+  if(body.teacherRatings===undefined&&form.version===1&&teachers.length<=1)return;
+  if(!Array.isArray(body.teacherRatings)||body.teacherRatings.length!==teachers.length||new Set(body.teacherRatings.map(t=>t?.instructorId)).size!==teachers.length||body.teacherRatings.some(t=>!t||!teachers.some(i=>i.id===t.instructorId)||!Number.isInteger(t.score)||t.score<1||t.score>5))throw fail('투입 강사별 평가를 모두 선택해 주세요.');
+};
+const versionsFor = (state,id) => formsFor(state,id).map(f=>({version:f.version,title:f.title,count:(state._surveys?.responses||[]).filter(r=>r.courseId===id&&(r.version||1)===f.version).length}));
+
 const courseView = (c, state) => ({id: c.id, title: c.title, date: c.date, capacity: c.capacity,
-  instructor: state.instructors.find(i => i.id === c.instructorId)?.name || '미등록'});
+  instructor: courseTeachers(state,c.id).map(i=>i.name).join(' · ') || '미등록',teachers:courseTeachers(state,c.id)});
 const surveyCourses = state => {
   const records = new Map((state._surveys?.sessions || []).map(c => [c.id, c]));
   for (const c of state.courses) if (!records.has(c.id)) records.set(c.id, c);
@@ -80,24 +95,29 @@ export function prepareSurveySms(state, input, origin) {
   return {messages:selected.map(a=>({to:a.phone,text})),image};
 }
 
-export function surveySummary(state, courseId) {
+export function surveySummary(state, courseId, version) {
   const course = surveyCourses(state).find(c => c.id === courseId);
   if (!course) throw fail('교육과정을 찾을 수 없습니다.', 404);
-  const responses = (state._surveys?.responses || []).filter(r => r.courseId === courseId);
-  const questions = SURVEY_QUESTIONS.map((text, index) => {
+  const form=formFor(state,courseId,version);
+  if(!form)throw fail('설문 버전을 찾을 수 없습니다.',404);
+  const responses = (state._surveys?.responses || []).filter(r => r.courseId === courseId && (r.version||1)===form.version);
+  const questions = form.questions.map((text, index) => {
     const counts = [0, 0, 0, 0, 0];
     for (const response of responses) counts[response.ratings[index] - 1]++;
     const total = counts.reduce((sum, count) => sum + count, 0);
-    return {text, counts, average: total ? counts.reduce((sum, count, i) => sum + count * (i + 1), 0) / total : null,
+    const label=index===form.teacherIndex&&(form.teachers||[]).length===1?form.teachers[0].name+' 강사 · '+form.teacherPrompt:text;
+    return {text:label, counts, average: total ? counts.reduce((sum, count, i) => sum + count * (i + 1), 0) / total : null,
       positive: total ? (counts[3] + counts[4]) / total * 100 : null};
   });
+  const teacherResults=(form.teachers||[]).map(teacher=>{const scores=responses.map(r=>r.teacherRatings?.find(t=>t.instructorId===teacher.id)?.score??((form.teachers||[]).length===1?r.ratings[form.teacherIndex]:undefined)).filter(n=>Number.isFinite(n));return {...teacher,count:scores.length,average:scores.length?scores.reduce((a,b)=>a+b,0)/scores.length:null};});
   const approved = state.apps.filter(a => a.courseId === courseId && a.status === '승인' &&
     a.cancellationRequest?.state !== 'completed').length;
-  return {course: savedCourseView(course, state), open: state.courses.some(c=>c.id===courseId) && isOpen(state, course), count: responses.length, approved,
-    questions, textQuestions: SURVEY_TEXT_QUESTIONS,
-    overall: questions[0].average, applicability: questions[7].average,
+  return {course: {...savedCourseView(course,state),...((form.teachers||[]).length?{instructor:form.teachers.map(t=>t.name).join(' · ')}:{})}, open: state.courses.some(c=>c.id===courseId) && isOpen(state, course), count: responses.length, approved,
+    form,teacherResults,epoch:epochFor(state,courseId),versions:versionsFor(state,courseId),totalCount:(state._surveys?.responses||[]).filter(r=>r.courseId===courseId).length,
+    questions, textQuestions: form.textQuestions,
+    overall: questions[form.overallIndex]?.average ?? null, applicability: questions[form.applicabilityIndex]?.average ?? null,teacherScore:questions[form.teacherIndex]?.average ?? null,
     comments: responses.map(r => ({submittedAt: r.submittedAt, application: r.application, improvement: r.improvement})),
-    responses: responses.map(({submittedAt, ratings, application, improvement}) => ({submittedAt, ratings, application, improvement})),
+    responses: responses.map(({submittedAt, ratings, application, improvement,teacherRatings}) => ({submittedAt, ratings, application, improvement,teacherRatings})),
     updatedAt: new Date().toISOString()};
 }
 
@@ -140,10 +160,13 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
             }
             const course = state.courses.find(c => c.id === entry.courseId);
             if (!course) throw fail('교육과정을 찾을 수 없습니다.', 404);
+            const activeForm=formFor(state,entry.courseId);
+            validateAnswers(activeForm,entry);
+            if((entry.epoch||0)!==epochFor(state,entry.courseId))throw fail('설문이 리셋되었습니다. 화면을 새로고침한 뒤 다시 응답하세요.',409);
             const existing = state._surveys.responses.find(r => r.id === entry.id);
             if (existing) {
               if (JSON.stringify(existing.ratings) !== JSON.stringify(entry.ratings) ||
-                  existing.application !== entry.application || existing.improvement !== entry.improvement) {
+                  existing.application !== entry.application || existing.improvement !== entry.improvement || JSON.stringify(existing.teacherRatings||[])!==JSON.stringify(entry.teacherRatings||[])) {
                 throw fail('이 브라우저에서 이미 응답했습니다.', 409);
               }
               outcomes.push({duplicate: true}); checks.push(latest=>latest._surveys?.responses?.some(r=>r.id===entry.id)); continue;
@@ -152,7 +175,7 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
             if (state._surveys.responses.length >= 3000) throw fail('저장 한도에 도달했습니다. 교육 담당자에게 문의해 주세요.', 409);
             state._surveys.sessions ||= [];
             if (!state._surveys.sessions.some(c => c.id === course.id)) {
-              state._surveys.sessions.push({...courseView(course,state),instructorId:course.instructorId || ''});
+              state._surveys.sessions.push({...courseView(course,state),instructorId:course.instructorId || '',instructorIds:courseTeachers(state,course.id).map(i=>i.id)});
             }
             state._surveys.responses.push(entry);
             outcomes.push({duplicate: false}); checks.push(latest=>latest._surveys?.responses?.some(r=>r.id===entry.id)); changed = true;
@@ -207,23 +230,31 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
         }
         if (url.pathname === '/api/surveys/admin/references') {
           const today = new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Seoul'});
-          reply(res,200,{references:surveyCourses(state).map(c=>{
-            const summary=surveySummary(state,c.id);
-            return {courseId:c.id,instructorId:c.instructorId||'',title:summary.course.title,date:summary.course.date,
-              count:summary.count,overall:summary.overall,teacherScore:summary.questions[2].average,
-              phase:(c.endDate||c.date)<today?'완료':c.date===today?'교육 당일':'예정'};
-          })});
+          const references=[];
+          for(const c of surveyCourses(state)){
+            const records=new Map();
+            for(const f of formsFor(state,c.id)){
+              const summary=surveySummary(state,c.id,f.version);
+              for(const teacher of summary.teacherResults){const previous=records.get(teacher.id);if(previous?.count&&!teacher.count)continue;records.set(teacher.id,{courseId:c.id,instructorId:teacher.id,title:summary.course.title,date:summary.course.date,surveyVersion:f.version,count:teacher.count,overall:summary.overall,teacherScore:teacher.average,phase:(c.endDate||c.date)<today?'완료':c.date===today?'교육 당일':'예정'});}
+            }
+            references.push(...records.values());
+          }
+          reply(res,200,{references});
           return true;
         }
         if (url.pathname === '/api/surveys/admin/results') {
-          reply(res,200,surveySummary(state,id));
+          reply(res,200,surveySummary(state,id,url.searchParams.has('version')?Number(url.searchParams.get('version')):undefined));
           return true;
         }
         const course = state.courses.find(c => c.id === id);
         if (!course) throw fail('교육과정을 찾을 수 없습니다.', 404);
-        if (url.pathname === '/api/surveys/form') reply(res, 200, {
-          course: courseView(course, state), open: isOpen(state, course), version: SURVEY_VERSION,
-          questions: SURVEY_QUESTIONS, textQuestions: SURVEY_TEXT_QUESTIONS
+        const form=formFor(state,id);
+        if(url.pathname==='/api/surveys/admin/design'){
+          reply(res,200,{course:courseView(course,state),form,assignedTeachers:courseTeachers(state,id),epoch:epochFor(state,id),versions:versionsFor(state,id)});return true;
+        }
+        if (['/api/surveys/form','/api/surveys/admin/preview'].includes(url.pathname)) reply(res, 200, {
+          course: courseView(course, state), open: url.pathname.endsWith('/preview') || isOpen(state, course),
+          ...form,epoch:epochFor(state,id),simulation:url.pathname.endsWith('/preview')
         });
         else throw fail('요청 경로를 찾을 수 없습니다.', 404);
         return true;
@@ -234,7 +265,7 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
       const chunks = []; let size = 0;
       for await (const chunk of req) {
         size += chunk.length;
-        if (size > 12000) throw fail('응답 내용이 너무 깁니다.', 413);
+        if (size > (admin?40000:12000)) throw fail('응답 내용이 너무 깁니다.', 413);
         chunks.push(chunk);
       }
       let body;
@@ -243,6 +274,47 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
       if (!body || typeof body !== 'object') throw fail('응답 형식을 확인해 주세요.');
       const courseId = body.courseId;
       if (typeof courseId !== 'string' || courseId.length > 100) throw fail('교육과정을 확인해 주세요.');
+      if(url.pathname==='/api/surveys/admin/design'){
+        const input=body.form;
+        if(!input||typeof input.title!=='string'||!input.title.trim()||input.title.length>160||typeof input.intro!=='string'||input.intro.length>1500||typeof input.teacherPrompt!=='string'||!input.teacherPrompt.trim()||input.teacherPrompt.length>300||!Array.isArray(input.questions)||input.questions.length<1||input.questions.length>20||!Array.isArray(input.textQuestions)||input.textQuestions.length>2||[...input.questions,...input.textQuestions].some(q=>typeof q!=='string'||!q.trim()||q.length>300))throw fail('설문 제목·안내문과 문항을 확인하세요. 평가는 1~20개, 서술형은 0~2개입니다.');
+        for(const key of ['overallIndex','teacherIndex','applicabilityIndex'])if(!Number.isInteger(input[key])||input[key]<(key==='overallIndex'?0:-1)||input[key]>=input.questions.length)throw fail('분석 지표에 연결할 문항을 확인하세요.');
+        const fields={title:input.title.trim(),intro:input.intro.trim(),teacherPrompt:input.teacherPrompt.trim(),questions:input.questions.map(q=>q.trim()),textQuestions:input.textQuestions.map(q=>q.trim()),overallIndex:input.overallIndex,teacherIndex:input.teacherIndex,applicabilityIndex:input.applicabilityIndex};
+        let version;
+        const state=await storage.mutate(latest=>{
+          if(!latest.courses.some(c=>c.id===courseId))throw fail('교육과정을 찾을 수 없습니다.',404);
+          const current=formFor(latest,courseId);
+          fields.teachers=courseTeachers(latest,courseId);
+          if(Object.keys(fields).every(key=>JSON.stringify(current[key])===JSON.stringify(fields[key]))){version=current.version;return false;}
+          if(body.baseVersion!==current.version)throw fail('다른 담당자가 설문을 수정했습니다. 최신 설문을 다시 불러오세요.',409);
+          latest._surveys ||= {configs:[],responses:[]};latest._surveys.forms ||= [];
+          if(latest._surveys.forms.length>=500)throw fail('설문 버전 저장 한도에 도달했습니다.',409);
+          version=current.version+1;latest._surveys.forms.push({courseId,version,...fields,createdAt:new Date().toISOString()});
+        },latest=>{const saved=formFor(latest,courseId,version);return saved&&Object.keys(fields).every(key=>JSON.stringify(saved[key])===JSON.stringify(fields[key]));});
+        remember(state);reply(res,200,{ok:true,form:formFor(state,courseId,version)});return true;
+      }
+      if(url.pathname==='/api/surveys/admin/reset'){
+        if(typeof body.requestId!=='string'||!/^[a-zA-Z0-9-]{16,80}$/.test(body.requestId))throw fail('리셋 요청을 확인하세요.');
+        let deleted=0;
+        const state=await storage.mutate(latest=>{
+          const course=surveyCourses(latest).find(c=>c.id===courseId);if(!course)throw fail('교육과정을 찾을 수 없습니다.',404);
+          const current=configFor(latest,courseId)||{courseId};
+          if(current.resetRequestId===body.requestId)return false;
+          const count=(latest._surveys?.responses||[]).filter(r=>r.courseId===courseId).length;
+          if(body.confirmTitle!==course.title||body.expectedEpoch!==epochFor(latest,courseId)||body.expectedTotal!==count)throw fail('과정 또는 응답 수가 변경되었습니다. 새로고침 후 다시 확인하세요.',409);
+          latest._surveys ||= {configs:[],responses:[]};deleted=count;
+          latest._surveys.responses=(latest._surveys.responses||[]).filter(r=>r.courseId!==courseId);
+          latest._surveys.configs=(latest._surveys.configs||[]).filter(c=>c.courseId!==courseId);
+          latest._surveys.configs.push({...current,courseId,epoch:(current.epoch||0)+1,resetRequestId:body.requestId,resetAt:new Date().toISOString()});
+        },latest=>configFor(latest,courseId)?.resetRequestId===body.requestId);
+        remember(state);reply(res,200,{ok:true,deleted,epoch:epochFor(state,courseId)});return true;
+      }
+      if(url.pathname==='/api/surveys/admin/simulate'){
+        const state=await read();if(!state.courses.some(c=>c.id===courseId))throw fail('교육과정을 찾을 수 없습니다.',404);
+        const form=formFor(state,courseId);validateAnswers(form,body);
+        if((body.epoch||0)!==epochFor(state,courseId))throw fail('설문이 변경되었습니다. 미리보기를 새로 열어 주세요.',409);
+        for(const key of ['application','improvement'])if(body[key]!==undefined&&(typeof body[key]!=='string'||body[key].length>1000))throw fail('서술형 응답은 1,000자 이내로 입력하세요.');
+        reply(res,200,{ok:true,simulation:true,average:body.ratings.reduce((a,b)=>a+b,0)/body.ratings.length});return true;
+      }
       if (url.pathname === '/api/surveys/admin/contacts') {
         const fields = {};
         for (const key of ['name','company','department','phone']) {
@@ -280,14 +352,16 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
         const savedState=await storage.mutate(async state => {
           if (!state.courses.some(c => c.id === courseId)) throw fail('교육과정을 찾을 수 없습니다.', 404);
           state._surveys ||= {configs: [], responses: []};
+          const current=configFor(state,courseId);
           state._surveys.configs = (state._surveys.configs || []).filter(c => c.courseId !== courseId);
-          state._surveys.configs.push({courseId, open: body.open});
+          state._surveys.configs.push({...current,courseId, open: body.open});
         });
         remember(savedState); reply(res, 200, {ok: true}); return true;
       }
       if (url.pathname !== '/api/surveys/submit') throw fail('요청 경로를 찾을 수 없습니다.', 404);
-      if (body.version !== SURVEY_VERSION || !Array.isArray(body.ratings) ||
-          body.ratings.length !== SURVEY_QUESTIONS.length ||
+      if (body.teacherRatings!==undefined&&(!Array.isArray(body.teacherRatings)||body.teacherRatings.length>50))throw fail('강사 평가 형식을 확인하세요.');
+      if (!Number.isInteger(body.version) || body.version<1 || !Number.isInteger(body.epoch??0) || (body.epoch??0)<0 || !Array.isArray(body.ratings) ||
+          body.ratings.length<1 || body.ratings.length>20 ||
           body.ratings.some(r => !Number.isInteger(r) || r < 1 || r > 5)) throw fail('모든 평가 문항에 1~5점을 선택해 주세요.');
       if (typeof body.responseId !== 'string' || !/^[a-f0-9]{32}$/.test(body.responseId)) throw fail('응답 식별자를 확인해 주세요.');
       const text = key => {
@@ -295,8 +369,10 @@ export function createSurveyRoutes({storage, adminAuth, reply, origin}) {
         if (typeof value !== 'string' || value.length > 1000) throw fail('서술형 응답은 1,000자 이내로 입력해 주세요.');
         return value.trim();
       };
-      const entry = {id: crypto.createHash('sha256').update(courseId + ':' + body.responseId).digest('hex'),
-        courseId, version: SURVEY_VERSION, ratings: body.ratings,
+      const epoch=body.epoch||0;
+      const key=body.version===1&&epoch===0?courseId:courseId+':v'+body.version+':e'+epoch;
+      const entry = {id: crypto.createHash('sha256').update(key + ':' + body.responseId).digest('hex'),
+        courseId, version:body.version,epoch, ratings: body.ratings,...(body.teacherRatings===undefined?{}:{teacherRatings:body.teacherRatings.map(t=>({instructorId:t?.instructorId,score:t?.score}))}),
         application: text('application'), improvement: text('improvement'), submittedAt: new Date().toISOString()};
       const started = performance.now();
       const result = await enqueue(entry);

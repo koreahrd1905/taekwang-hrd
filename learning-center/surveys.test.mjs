@@ -428,3 +428,135 @@ test('묶음 시트 저장 실패 시 설문·명단 모두 성공으로 처리�
  const retried=await Promise.all([h.request('/api/surveys/submit',response()),h.request('/api/surveys/admin/contacts',contact,cookie)]);
  assert(retried.every(r=>r.status===200));assert.equal(h.state()._surveys.responses.length,1);assert.equal(h.state()._surveys.contacts.length,1);
 });
+
+const designedForm=()=>({title:'리더십 반응 평가',intro:'팀 운영과 코칭에 대한 의견을 부탁드립니다.',teacherPrompt:'사례를 이해하기 쉽게 설명했다.',questions:['교육에 만족한다.','강의 설명이 명확했다.','업무에 활용할 수 있다.'],textQuestions:['가장 유익한 내용은 무엇입니까?'],overallIndex:0,teacherIndex:1,applicabilityIndex:2});
+const multiTeacherState=()=>{const state=smsState();state.instructors.push({id:'teacher2',name:'두번째 강사',company:'교육회사'});state.courses[0].instructorIds=['teacher','teacher2'];return state;};
+const ratingsFor=(form,score=5)=>({courseId:'weekend-b',responseId:'a'.repeat(32),version:form.version,epoch:form.epoch||0,ratings:form.questions.map(()=>score),teacherRatings:(form.teachers||[]).map((t,i)=>({instructorId:t.id,score:i?3:5})),application:'적용 계획',improvement:''});
+
+test('과정별 설문은 독립적으로 수정하고 버전별 문항·응답·강사 점수를 분리한다',async t=>{
+ const h=await harness(t,multiTeacherState()),cookie=await h.login();
+ const old=await (await h.request('/api/surveys/form?course=weekend-b')).json();
+ assert.deepEqual(old.teachers.map(t=>t.name),['검증 강사','두번째 강사']);
+ assert.equal((await h.request('/api/surveys/submit',ratingsFor(old))).status,200);
+ assert.equal((await h.request('/api/surveys/admin/design',{courseId:'weekend-b',baseVersion:1,form:designedForm()})).status,401);
+ const saved=await (await h.request('/api/surveys/admin/design',{courseId:'weekend-b',baseVersion:1,form:designedForm()},cookie)).json();
+ assert.equal(saved.form.version,2);assert.equal(saved.form.teachers.length,2);
+ const current=await (await h.request('/api/surveys/form?course=weekend-b')).json();
+ assert.equal(current.title,'리더십 반응 평가');assert.equal(current.questions.length,3);
+ assert.equal((await h.request('/api/surveys/submit',ratingsFor(old))).status,409);
+ const wrong={...ratingsFor(current),teacherRatings:[{instructorId:'teacher',score:5}]};
+ assert.equal((await h.request('/api/surveys/submit',wrong)).status,400);
+ assert.equal((await h.request('/api/surveys/submit',ratingsFor(current,4))).status,200);
+ const summary=await (await h.request('/api/surveys/admin/results?course=weekend-b',null,cookie)).json();
+ assert.equal(summary.count,1);assert.equal(summary.overall,4);assert.equal(summary.questions.length,3);assert.equal(summary.teacherResults[1].average,3);
+ const previous=await (await h.request('/api/surveys/admin/results?course=weekend-b&version=1',null,cookie)).json();
+ assert.equal(previous.count,1);assert.equal(previous.questions.length,9);assert.equal(previous.overall,5);assert.equal(summary.totalCount,2);
+ const other=await (await h.request('/api/surveys/form?course=other')).json();assert.equal(other.version,1);assert.equal(other.questions.length,9);
+ const refs=await (await h.request('/api/surveys/admin/references',null,cookie)).json();
+ assert.equal(refs.references.find(r=>r.instructorId==='teacher2').teacherScore,3);assert.equal(refs.references.find(r=>r.instructorId==='teacher2').surveyVersion,2);
+ const changed=designedForm();changed.title='다른 담당자의 변경';assert.equal((await h.request('/api/surveys/admin/design',{courseId:'weekend-b',baseVersion:1,form:changed},cookie)).status,409);
+ await h.restart();const nextCookie=await h.login();assert.equal((await (await h.request('/api/surveys/admin/results?course=weekend-b',null,nextCookie)).json()).teacherResults[1].average,3);
+});
+
+test('관리자 시뮬레이션은 접수 종료 중에도 반복 가능하며 실제 데이터·집계에 저장하지 않는다',async t=>{
+ const h=await harness(t,multiTeacherState()),cookie=await h.login();
+ await h.request('/api/surveys/admin/config',{courseId:'weekend-b',open:false},cookie);
+ assert.equal((await h.request('/api/surveys/admin/preview?course=weekend-b')).status,401);
+ const form=await (await h.request('/api/surveys/admin/preview?course=weekend-b',null,cookie)).json();
+ assert.equal(form.simulation,true);assert.equal(form.open,true);
+ const before=h.saves(),payload=ratingsFor(form);
+ assert.equal((await h.request('/api/surveys/admin/simulate',payload)).status,401);
+ for(let i=0;i<3;i++){const simulated=await h.request('/api/surveys/admin/simulate',payload,cookie);assert.equal(simulated.status,200);assert.equal((await simulated.json()).simulation,true);}
+ assert.equal(h.saves(),before);assert.equal(h.state()._surveys.responses.length,0);
+ assert.equal((await h.request('/api/surveys/submit',payload)).status,409);
+});
+
+test('응답 리셋은 선택 과정만 삭제하며 같은 기기의 재참여와 재시도 안전성을 보장한다',async t=>{
+ const initial=smsState();initial._surveys={configs:[{courseId:'other',open:true}],responses:[],contacts:[{id:'manual-kept',courseId:'weekend-b',name:'보존 명단',company:'회사',department:'부서',phone:'01011112222'}]};
+ const h=await harness(t,initial),cookie=await h.login();
+ assert.equal((await h.request('/api/surveys/submit',response())).status,200);
+ assert.equal((await h.request('/api/surveys/submit',{...response('b'.repeat(32)),courseId:'other'})).status,200);
+ const beforeApps=structuredClone(h.state().apps),beforeTeachers=structuredClone(h.state().instructors);
+ const input={courseId:'weekend-b',confirmTitle:initial.courses[0].title,expectedEpoch:0,expectedTotal:1,requestId:'reset-request-test-0001'};
+ assert.equal((await h.request('/api/surveys/admin/reset',input)).status,401);
+ assert.equal((await h.request('/api/surveys/admin/reset',{...input,expectedTotal:2},cookie)).status,409);
+ h.disconnect();const reset=await h.request('/api/surveys/admin/reset',input,cookie);assert.equal(reset.status,200);assert.equal((await reset.json()).epoch,1);
+ assert.equal(h.state()._surveys.responses.length,1);assert.equal(h.state()._surveys.responses[0].courseId,'other');
+ assert.deepEqual(h.state().apps,beforeApps);assert.deepEqual(h.state().instructors,beforeTeachers);assert.equal(h.state()._surveys.contacts.length,1);
+ assert.equal((await h.request('/api/surveys/submit',response())).status,409);
+ const form=await (await h.request('/api/surveys/form?course=weekend-b')).json();assert.equal(form.epoch,1);
+ assert.equal((await h.request('/api/surveys/submit',{...response(),epoch:1})).status,200);
+ assert.equal((await h.request('/api/surveys/admin/reset',input,cookie)).status,200,'같은 리셋 요청의 재시도가 새 응답을 지우지 않는다');
+ assert.equal(h.state()._surveys.responses.length,2);
+ await h.request('/api/surveys/admin/config',{courseId:'weekend-b',open:false},cookie);
+ await h.request('/api/surveys/admin/config',{courseId:'weekend-b',open:true},cookie);
+ assert.equal((await (await h.request('/api/surveys/form?course=weekend-b')).json()).epoch,1);
+});
+
+test('설문 문항 수·분석 지표·투입 강사 위조 입력을 검증한다',async t=>{
+ const h=await harness(t,multiTeacherState()),cookie=await h.login();
+ for(const form of [{...designedForm(),questions:[]},{...designedForm(),teacherIndex:9},{...designedForm(),textQuestions:['a','b','c']}])assert.equal((await h.request('/api/surveys/admin/design',{courseId:'weekend-b',baseVersion:1,form},cookie)).status,400);
+ const current=await (await h.request('/api/surveys/form?course=weekend-b')).json();
+ for(const teacherRatings of [[],[{instructorId:'teacher',score:5},{instructorId:'unknown',score:4}],[{instructorId:'teacher',score:5},{instructorId:'teacher',score:4}]])assert.equal((await h.request('/api/surveys/submit',{...ratingsFor(current),teacherRatings})).status,400);
+ assert.equal(h.state()._surveys?.responses?.length||0,0);
+});
+
+function learnerUi(data,search,stored=new Map()){
+ const nodes=new Map(),requests=[];
+ const node=id=>{if(!nodes.has(id))nodes.set(id,{innerHTML:'',textContent:'',value:'',disabled:false,setAttribute(){},removeAttribute(){},querySelectorAll(){return []},addEventListener(){},reportValidity(){return true}});return nodes.get(id);};
+ const context={document:{getElementById:node},location:{search},URLSearchParams,AbortController,Uint8Array,TextEncoder,setTimeout,clearTimeout,setInterval,clearInterval,
+  localStorage:{getItem:key=>stored.get(key)||null,setItem:(key,value)=>stored.set(key,value)},crypto:{getRandomValues:bytes=>bytes.fill(7)},
+  FormData:function(){return [...data.questions.map((_,i)=>['q'+i,'5']),...(data.teachers||[]).map((_,i)=>['teacher'+i,i?'3':'5']),['application','검증'],['improvement','']];},
+  fetch:async(url,options={})=>{requests.push({url,...options});return Response.json(options.method==='POST'?{ok:true,simulation:true}:data);}};
+ let source=fs.readFileSync(new URL('./survey-app.js',import.meta.url),'utf8').replace('(admin?dashboard():learner()).catch(error=>{','globalThis.surveyUi={learner};return;(admin?dashboard():learner()).catch(error=>{');
+ vm.createContext(context);vm.runInContext(source,context);return {node,requests,context,stored};
+}
+
+test('모바일 관리자 미리보기는 모든 강사 이름을 표시하고 동일 기기에서 반복하며 완료 기록을 남기지 않는다',async()=>{
+ const data={...designedForm(),version:2,epoch:0,open:true,course:{title:'과정',date:'2026-12-12',instructor:'첫 강사 · 둘째 강사'},teachers:[{id:'t1',name:'첫 강사'},{id:'t2',name:'둘째 강사'}]};
+ const stored=new Map([['hrd-survey-v1-weekend-b-v2-e0-done','1']]);
+ const h=learnerUi(data,'?preview=1&course=weekend-b',stored);
+ await h.context.surveyUi.learner();assert(h.node('surveyApp').innerHTML.includes('첫 강사'));assert(h.node('surveyApp').innerHTML.includes('둘째 강사'));
+ for(let i=0;i<3;i++){
+  await h.node('responseForm').onsubmit({preventDefault(){}});
+  assert(h.node('surveyApp').innerHTML.includes('시뮬레이션을 완료했습니다'));
+  const payload=JSON.parse(h.requests.at(-1).body);assert.equal(payload.teacherRatings.length,2);assert.equal(payload.teacherRatings[1].score,3);
+  if(i<2)await h.node('repeatSimulation').onclick();
+ }
+ assert.equal(h.requests.filter(r=>r.url==='/api/surveys/admin/simulate').length,3);
+ assert.equal(h.requests.filter(r=>r.url==='/api/surveys/submit').length,0);
+ assert.equal(stored.get('hrd-survey-v1-weekend-b-v2-e0-done'),'1');
+});
+
+test('리셋 후 모바일 완료 표시는 새 응답 회차에서 해제되며 새 버전은 독립적으로 응답한다',async()=>{
+ const data={...designedForm(),version:1,epoch:0,open:true,course:{title:'과정',date:'2026-12-12',instructor:'강사'},teachers:[]};
+ const stored=new Map([['hrd-survey-v1-weekend-b-done','1']]);
+ const before=learnerUi(data,'?course=weekend-b',stored);await before.context.surveyUi.learner();assert(before.node('surveyApp').innerHTML.includes('응답이 저장되었습니다'));
+ const after=learnerUi({...data,epoch:1},'?course=weekend-b',stored);await after.context.surveyUi.learner();assert(after.node('surveyApp').innerHTML.includes('id="responseForm"'));
+ const version=learnerUi({...data,version:2},'?course=weekend-b',stored);await version.context.surveyUi.learner();assert(version.node('surveyApp').innerHTML.includes('id="responseForm"'));
+});
+
+test('추가 강사 연결은 등록된 강사만 허용하고 명단과 기존 응답을 보존한다',()=>{
+ const state=multiTeacherState(),old=state.courses[0];
+ const next=mergeStorageChanges(state,[{collection:'courses',id:old.id,before:old,after:{id:old.id,instructorIds:['teacher','teacher2']}}]);
+ assert.deepEqual(next.courses[0].instructorIds,['teacher','teacher2']);assert.deepEqual(next.apps,state.apps);
+ assert.throws(()=>mergeStorageChanges(state,[{collection:'courses',id:old.id,before:old,after:{id:old.id,instructorIds:['unknown']}}]));
+});
+
+test('설문 편집 화면은 선택 과정의 제목·문항·강사 구성을 불러와 별도 버전으로 저장한다',async()=>{
+ const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,{value:'',innerHTML:'',textContent:'',disabled:false,open:false});return nodes.get(id);};
+ let saved,onSaved=0;
+ const context={document:{getElementById:node},location:{search:'?admin=1'},URLSearchParams,AbortController,setTimeout,clearTimeout,fetch:async(url,options={})=>{
+  if(options.method==='POST'){saved=JSON.parse(options.body);return Response.json({ok:true,form:{...saved.form,version:2,teachers:[{id:'teacher',name:'검증 강사'}]}});}
+  return Response.json({form:{...designedForm(),version:1},assignedTeachers:[{id:'teacher',name:'검증 강사'}]});
+ }};
+ const source=fs.readFileSync(new URL('./survey-app.js',import.meta.url),'utf8').replace('(admin?dashboard():learner()).catch(error=>{','globalThis.editorUi={installSurveyDesigner};return;(admin?dashboard():learner()).catch(error=>{');
+ vm.createContext(context);vm.runInContext(source,context);
+ const select={value:'weekend-b',disabled:false};const reset=context.editorUi.installSurveyDesigner(select,async()=>{onSaved++;});
+ await node('reloadSurveyDesign').onclick();assert.equal(node('surveyDesignTitle').value,designedForm().title);assert(node('surveyAssignedTeachers').textContent.includes('검증 강사'));
+ node('surveyDesignTitle').value='운영 방식에 맞춘 새 설문';node('surveyDesignQuestions').value='문항1\n문항2\n문항3';
+ await node('surveyDesignForm').onsubmit({preventDefault(){}});
+ assert.equal(saved.courseId,'weekend-b');assert.equal(saved.baseVersion,1);assert.equal(saved.form.questions.length,3);assert.equal(onSaved,1);assert.equal(select.disabled,false);
+ assert(node('surveyDesignStatus').textContent.includes('버전 2'));
+ select.value='other';reset();assert.equal(node('surveyDesignTitle').value,'');assert(node('previewSurveyDesign').href.includes('course=other'));
+});
